@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Точка входу крону для оновлення status.json у публічному фід-репозиторії.
+Точка входу крону для оновлення status.json у публічному фід-репозирії.
 
-- Імпортує fetch_sources, collect_rows, KYIV із ztoe_city_addresses.py
+- Використовує fetch_sources, collect_rows, KYIV із ztoe_city_addresses.py (якщо є поруч)
+  або вбудовану реалізацію (працює і без ztoe_city_addresses.py)
 - НЕ викликає send_to_log із ztoe_city_addresses.py
 - Зіставляє рядки через match.match_rows і пушить status.json через push.publish_status
 - У stdout — лише лічильники, без міста, вулиць, номерів і адрес
@@ -30,8 +31,9 @@ from __future__ import annotations
 import json
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import List, Tuple
 
 ROOT_DIR = Path(__file__).resolve().parent
 MAP_SYNC_SCRIPTS = ROOT_DIR / "scripts" / "map_sync"
@@ -40,10 +42,180 @@ if str(ROOT_DIR) not in sys.path:
 if str(MAP_SYNC_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(MAP_SYNC_SCRIPTS))
 
-from ztoe_city_addresses import KYIV, collect_rows, fetch_sources  # noqa: E402
 from hashutil import salt_from_env  # noqa: E402
 from match import build_match_index, match_rows  # noqa: E402
 from push import publish_status  # noqa: E402
+
+try:
+    from ztoe_city_addresses import KYIV, collect_rows, fetch_sources  # noqa: E402
+except ModuleNotFoundError:
+    from zoneinfo import ZoneInfo
+
+    KYIV = ZoneInfo("Europe/Kyiv")
+    _KIND_ACCIDENT = "Аварія"
+    _KIND_REPAIR = "Ремонт"
+
+    def _parse_api_dt(value: object) -> datetime | None:
+        if not value:
+            return None
+        try:
+            return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+
+    def _kyiv_wall(dt: datetime) -> datetime:
+        return dt.replace(tzinfo=None).replace(tzinfo=KYIV)
+
+    def _is_currently_active(doc: dict, now: datetime) -> bool:
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=KYIV)
+        now_utc = now.astimezone(timezone.utc)
+        start = _parse_api_dt(doc.get("dateEvent"))
+        end = _parse_api_dt(doc.get("datePlanIn"))
+        if start is None:
+            return False
+        if _kyiv_wall(start).astimezone(timezone.utc) > now_utc:
+            return False
+        if end is None:
+            return True
+        return _kyiv_wall(end).astimezone(timezone.utc) >= now_utc
+
+    def _sub_and_type(doc: dict) -> Tuple[int, int]:
+        try:
+            sub = int(doc.get("switchSubReason") or 0)
+        except (TypeError, ValueError):
+            sub = 0
+        try:
+            type_off = int(doc.get("typeOff")) if doc.get("typeOff") is not None else -1
+        except (TypeError, ValueError):
+            type_off = -1
+        return sub, type_off
+
+    def _is_gpv(doc: dict) -> bool:
+        koment = (doc.get("koment") or doc.get("comment") or "").upper()
+        if "ГПВ" in koment:
+            return True
+        type_name = doc.get("type_name") or doc.get("typeName") or doc.get("typeOffName") or ""
+        if isinstance(type_name, str):
+            tn = type_name.lower()
+            if "погодин" in tn or "гпв" in tn:
+                return True
+        sub, _ = _sub_and_type(doc)
+        return sub == 2
+
+    def _is_real_accident(doc: dict) -> bool:
+        if _is_gpv(doc):
+            return False
+        sub, type_off = _sub_and_type(doc)
+        if sub in (1, 3):
+            return True
+        if sub > 0:
+            return False
+        return type_off == 1
+
+    def _is_repair(doc: dict) -> bool:
+        if _is_gpv(doc):
+            return False
+        src = (doc.get("_source") or doc.get("source") or "").lower()
+        if src in ("planeds", "pw_accident_planeds", "planned"):
+            return True
+        return not _is_real_accident(doc)
+
+    def _is_target_city(doc: dict, city_name: str) -> bool:
+        if not city_name:
+            return False
+        city = doc.get("city") or {}
+        if not isinstance(city, dict):
+            return False
+        return (city.get("name") or "").strip().casefold() == city_name.casefold()
+
+    def _load_collection(client: object, api_base: str, path: str) -> List[dict]:
+        response = client.get(f"{api_base}/{path}", params={"pagination": "false"})  # type: ignore[attr-defined]
+        response.raise_for_status()
+        data = response.json()
+        if isinstance(data, list):
+            return data
+        batch = list(data.get("hydra:member") or [])
+        view = data.get("hydra:view") or {}
+        if batch and not view.get("hydra:next"):
+            return batch
+
+        items: List[dict] = []
+        page = 1
+        while page <= 200:
+            response = client.get(
+                f"{api_base}/{path}",
+                params={"page": page, "itemsPerPage": 100},
+            )  # type: ignore[attr-defined]
+            response.raise_for_status()
+            data = response.json()
+            if isinstance(data, list):
+                items.extend(data)
+                break
+            batch = data.get("hydra:member") or []
+            items.extend(batch)
+            if not (data.get("hydra:view") or {}).get("hydra:next") or not batch:
+                break
+            page += 1
+        return items
+
+    def fetch_sources() -> Tuple[List[dict], List[dict]]:
+        import httpx
+
+        api_base = (os.getenv("ZTOE_API_BASE") or "").rstrip("/")
+        if not api_base:
+            raise SystemExit("Немає ZTOE_API_BASE")
+        headers = {
+            "Accept": "application/ld+json",
+            "User-Agent": "ztoe-map-sync/1.0",
+        }
+        with httpx.Client(timeout=90, headers=headers) as client:
+            accidents = _load_collection(client, api_base, "pw_accidents")
+            planeds = _load_collection(client, api_base, "pw_accident_planeds")
+        for item in planeds:
+            item["_source"] = "planeds"
+        return accidents, planeds
+
+    def collect_rows(accidents: List[dict], planeds: List[dict], now: datetime) -> List[dict]:
+        city_name = (os.getenv("CITY_NAME") or "").strip()
+        if not city_name:
+            raise SystemExit("Немає CITY_NAME")
+        seen: set[Tuple[str, str, str]] = set()
+        rows: List[dict] = []
+
+        def take(doc: dict, kind: str) -> None:
+            if not _is_target_city(doc, city_name) or not _is_currently_active(doc, now):
+                return
+            street_obj = doc.get("street") or {}
+            street = (
+                (street_obj.get("name") or "").strip()
+                if isinstance(street_obj, dict)
+                else ""
+            ) or (doc.get("streetName") or doc.get("street_name") or "").strip()
+            raw_b = (doc.get("buildingNames") or "").strip()
+            buildings = "" if raw_b in ("", "0", "-", "—") else raw_b
+            key = (kind, street.casefold(), buildings)
+            if not street or key in seen:
+                return
+            seen.add(key)
+            rows.append(
+                {
+                    "kind": kind,
+                    "street": street,
+                    "buildings": buildings,
+                    "koment": (doc.get("koment") or doc.get("comment") or "").strip(),
+                }
+            )
+
+        for doc in accidents:
+            if _is_real_accident(doc):
+                take(doc, _KIND_ACCIDENT)
+            elif _is_repair(doc):
+                take(doc, _KIND_REPAIR)
+        for doc in planeds:
+            if _is_repair(doc):
+                take(doc, _KIND_REPAIR)
+        return rows
 
 
 def status_line(msg: str) -> None:
