@@ -1,0 +1,51 @@
+# Приклад workflow для публічного репозиторію mybot_monitor (.github/workflows/map_sync.yml)
+# Не містить жодних назв міст або адрес: довідники беруться з приватного репо мапи лише на час запуску.
+
+name: Map Status Sync
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: map-status-sync
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout monitor scripts
+        uses: actions/checkout@v4
+
+      - name: Checkout private map dictionaries
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.MAP_PRIVATE_REPO }}
+          token: ${{ secrets.MAP_PRIVATE_REPO_TOKEN || secrets.MAP_GITHUB_TOKEN }}
+          path: _private_map
+          sparse-checkout: |
+            pipeline/data
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install --no-cache-dir httpx
+
+      - name: Sync status.json to public feed repo
+        env:
+          ZTOE_API_BASE: ${{ secrets.ZTOE_API_BASE }}
+          CITY_NAME: ${{ secrets.CITY_NAME }}
+          MAP_SALT: ${{ secrets.MAP_SALT }}
+          MAP_DATA_DIR: _private_map/pipeline/data
+          MAP_FEED_GITHUB_REPO: ${{ secrets.MAP_FEED_GITHUB_REPO }}
+          MAP_FEED_GITHUB_TOKEN: ${{ secrets.MAP_FEED_GITHUB_TOKEN }}
+          MAP_GITHUB_TOKEN: ${{ secrets.MAP_GITHUB_TOKEN }}
+          ZTOE_BOT_TOKEN: ${{ secrets.ZTOE_BOT_TOKEN }}
+          TELEGRAM_LOG_CHANNEL_ID: ${{ secrets.TELEGRAM_LOG_CHANNEL_ID }}
+          MAP_LOG_THREAD_ID: ${{ secrets.MAP_LOG_THREAD_ID }}
+        run: python3 ztoe_map_sync.py
