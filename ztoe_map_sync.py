@@ -340,7 +340,13 @@ def main() -> int:
         try:
             action = publish_status(fresh_status, now)
         except Exception as exc:  # noqa: BLE001
-            status_line(f"ztoe_map_sync: push failed {type(exc).__name__}")
+            resp = getattr(exc, "response", None)
+            req = getattr(exc, "request", None)
+            if resp is not None:
+                method = getattr(req, "method", "?")
+                status_line(f"ztoe_map_sync: push failed HTTP {resp.status_code} ({method})")
+            else:
+                status_line(f"ztoe_map_sync: push failed {type(exc).__name__}")
             return 1
         try:
             _send_private_report(result, now)
