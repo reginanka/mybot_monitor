@@ -111,14 +111,29 @@ def github_put_file(
     }
     with httpx.Client(timeout=30) as client:
         response = client.put(url, headers=headers, json=body)
+        if response.status_code == 404 and sha is None and "branch" in body:
+            fallback_body = {k: v for k, v in body.items() if k != "branch"}
+            response = client.put(url, headers=headers, json=fallback_body)
     response.raise_for_status()
+
+
+def _normalize_repo_slug(raw: str) -> str:
+    slug = raw.strip()
+    for prefix in ("https://github.com/", "http://github.com/"):
+        if slug.startswith(prefix):
+            slug = slug[len(prefix):]
+            break
+    slug = slug.strip("/")
+    if slug.endswith(".git"):
+        slug = slug[:-4]
+    return slug
 
 
 def publish_status(fresh: dict, now: datetime) -> str:
     """Повертає дію. Без репо або токена нічого не шле."""
-    repo = (os.getenv("MAP_FEED_GITHUB_REPO") or "").strip()
+    repo = _normalize_repo_slug(os.getenv("MAP_FEED_GITHUB_REPO") or "")
     token = (os.getenv("MAP_FEED_GITHUB_TOKEN") or os.getenv("MAP_GITHUB_TOKEN") or "").strip()
-    path = (os.getenv("MAP_FEED_GITHUB_PATH") or "status.json").strip()
+    path = (os.getenv("MAP_FEED_GITHUB_PATH") or "status.json").strip().lstrip("/")
     branch = (os.getenv("MAP_FEED_GITHUB_BRANCH") or "main").strip() or "main"
     if os.getenv("DRY_RUN") == "1" or not repo or not token:
         return "dry"
