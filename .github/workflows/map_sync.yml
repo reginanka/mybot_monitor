@@ -37,6 +37,7 @@ jobs:
           CITY_NAME: ${{ secrets.CITY_NAME }}
           MAP_SALT: ${{ secrets.MAP_SALT }}
           MAP_DATA_DIR: _private_map/pipeline/data
+          GPV_CURRENT_PATH: data/current.json
           MAP_FEED_GITHUB_REPO: ${{ secrets.MAP_FEED_GITHUB_REPO }}
           MAP_FEED_GITHUB_TOKEN: ${{ secrets.MAP_FEED_GITHUB_TOKEN }}
           MAP_GITHUB_TOKEN: ${{ secrets.MAP_GITHUB_TOKEN }}
