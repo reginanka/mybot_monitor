@@ -176,12 +176,26 @@ except ModuleNotFoundError:
             item["_source"] = "planeds"
         return accidents, planeds
 
+    def _format_period(doc: dict) -> str:
+        start = _parse_api_dt(doc.get("dateEvent"))
+        if start is None:
+            return "період невідомий"
+        start = _kyiv_wall(start)
+        end = _parse_api_dt(doc.get("datePlanIn"))
+        if end is None:
+            return f"з {start.strftime('%H:%M %d.%m.%Y')}"
+        end = _kyiv_wall(end)
+        if start.date() == end.date():
+            return f"{start.strftime('%H:%M')}–{end.strftime('%H:%M')} {start.strftime('%d.%m.%Y')}"
+        return f"{start.strftime('%H:%M %d.%m')} – {end.strftime('%H:%M %d.%m.%Y')}"
+
     def collect_rows(accidents: List[dict], planeds: List[dict], now: datetime) -> List[dict]:
         city_name = (os.getenv("CITY_NAME") or "").strip()
         if not city_name:
             raise SystemExit("Немає CITY_NAME")
-        seen: set[Tuple[str, str, str]] = set()
+        seen: set[Tuple[str, str, str, str]] = set()
         rows: List[dict] = []
+        kind_order = {_KIND_ACCIDENT: 0, _KIND_REPAIR: 1}
 
         def take(doc: dict, kind: str) -> None:
             if not _is_target_city(doc, city_name) or not _is_currently_active(doc, now):
@@ -194,16 +208,20 @@ except ModuleNotFoundError:
             ) or (doc.get("streetName") or doc.get("street_name") or "").strip()
             raw_b = (doc.get("buildingNames") or "").strip()
             buildings = "" if raw_b in ("", "0", "-", "—") else raw_b
-            key = (kind, street.casefold(), buildings)
+            period = _format_period(doc)
+            key = (kind, street.casefold(), buildings, period)
             if not street or key in seen:
                 return
             seen.add(key)
+            start = _parse_api_dt(doc.get("dateEvent"))
             rows.append(
                 {
                     "kind": kind,
                     "street": street,
                     "buildings": buildings,
+                    "period": period,
                     "koment": (doc.get("koment") or doc.get("comment") or "").strip(),
+                    "_sort_start": _kyiv_wall(start) if start else now,
                 }
             )
 
@@ -215,6 +233,16 @@ except ModuleNotFoundError:
         for doc in planeds:
             if _is_repair(doc):
                 take(doc, _KIND_REPAIR)
+        rows.sort(
+            key=lambda row: (
+                kind_order.get(row["kind"], 9),
+                row["_sort_start"],
+                row["period"],
+                row["street"].casefold(),
+            )
+        )
+        for row in rows:
+            row.pop("_sort_start", None)
         return rows
 
 
