@@ -804,6 +804,49 @@ def fetch_per_city_streets() -> dict[int, int] | None:
     return dict(per_city) if per_city else None
 
 
+def collect_30min_aggregated_planned_slots(
+    accidents: List[dict],
+    planeds: List[dict],
+    current_schedules: dict,
+    queue_index: dict,
+    street_map: dict,
+    match_index: dict,
+    totals: dict[str, int],
+    salt: str,
+    now: datetime,
+    days_ahead: int = 2,
+) -> List[dict]:
+    """Збирає планові ремонти та ГПВ на кілька днів уперед у форматі pl."""
+    repair_windows = collect_planned_windows(accidents, planeds, now, days_ahead=days_ahead)
+    gpv_windows = collect_planned_gpv_windows(current_schedules, queue_index, now, days_ahead=days_ahead)
+
+    combined: dict[Tuple[str, str, str], List[dict]] = defaultdict(list)
+    for w in [*repair_windows, *gpv_windows]:
+        key = (w.get("from", ""), w.get("to", ""), w.get("p", ""))
+        for r in (w.get("rows") or []):
+            combined[key].append(r)
+
+    result_slots: List[dict] = []
+    for (from_iso, to_iso, period), rows in sorted(combined.items()):
+        if not rows:
+            continue
+        res = match_rows(rows, street_map, match_index, totals, salt, now=now)
+        st_status = res.get("status", {})
+        s_dict = st_status.get("s", {})
+        b_list = st_status.get("b", [])
+        if s_dict or b_list:
+            result_slots.append(
+                {
+                    "from": from_iso,
+                    "to": to_iso,
+                    "p": period,
+                    "s": s_dict,
+                    "b": b_list,
+                }
+            )
+    return result_slots
+
+
 def main() -> int:
     data_dir = Path(os.getenv("MAP_DATA_DIR") or (ROOT_DIR / "data" / "map_sync"))
     salt = salt_from_env()
