@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Set, Tuple
 from zoneinfo import ZoneInfo
 
@@ -336,7 +336,8 @@ def collect_oblast_planned_windows(
 ) -> List[Dict[str, Any]]:
     if now.tzinfo is None:
         now = now.replace(tzinfo=KYIV)
-    today = now.astimezone(KYIV).date()
+    now_kyiv = now.astimezone(KYIV)
+    today = now_kyiv.date()
     max_date = today + timedelta(days=days_ahead)
 
     grouped: Dict[Tuple[str, str, str], List[dict]] = defaultdict(list)
@@ -354,9 +355,15 @@ def collect_oblast_planned_windows(
         if start_wall.date() > max_date:
             return
         if end_wall is not None and end_wall.date() < today:
-            return
+            if is_currently_active(doc, now):
+                end_wall = datetime.combine(today, time(23, 59, 59), tzinfo=KYIV)
+            else:
+                return
         if end_wall is None and start_wall.date() < today:
-            return
+            if is_currently_active(doc, now):
+                end_wall = datetime.combine(today, time(23, 59, 59), tzinfo=KYIV)
+            else:
+                return
 
         from_iso = start_wall.replace(second=0, microsecond=0).isoformat(timespec="seconds")
         to_iso = (
@@ -371,10 +378,35 @@ def collect_oblast_planned_windows(
         seen.add(dk)
         grouped[(from_iso, to_iso, period)].append(doc)
 
+    def take_accident(doc: dict) -> None:
+        if not is_real_accident(doc):
+            return
+        if not is_currently_active(doc, now):
+            return
+        start = _parse_dt(doc.get("dateEvent"))
+        if start is None:
+            return
+        start_wall = _wall_kyiv(start)
+        end = _parse_dt(doc.get("datePlanIn"))
+        end_wall = _wall_kyiv(end) if end is not None else None
+        if end_wall is None or end_wall <= now_kyiv or end_wall.date() < today:
+            end_wall = datetime.combine(today, time(23, 59, 59), tzinfo=KYIV)
+
+        from_iso = start_wall.replace(second=0, microsecond=0).isoformat(timespec="seconds")
+        to_iso = end_wall.replace(second=0, microsecond=0).isoformat(timespec="seconds")
+        period = _format_period(doc)
+        dk = (from_iso, to_iso, _dedup_key(doc))
+        if dk in seen:
+            return
+        seen.add(dk)
+        grouped[(from_iso, to_iso, period)].append(doc)
+
     for doc in planeds:
         take(doc)
     for doc in accidents:
-        if not is_real_accident(doc):
+        if is_real_accident(doc):
+            take_accident(doc)
+        else:
             take(doc)
 
     out: List[Dict[str, Any]] = []
