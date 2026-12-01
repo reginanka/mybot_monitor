@@ -31,7 +31,8 @@ from __future__ import annotations
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Tuple
 
@@ -44,6 +45,7 @@ if str(MAP_SYNC_SCRIPTS) not in sys.path:
 
 from hashutil import salt_from_env  # noqa: E402
 from match import build_match_index, match_rows  # noqa: E402
+from oblast import build_oblast_status  # noqa: E402
 from push import publish_status  # noqa: E402
 
 try:
@@ -246,6 +248,165 @@ except ModuleNotFoundError:
         return rows
 
 
+def _parse_dt(value: object) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _wall_kyiv(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=None).replace(tzinfo=KYIV)
+
+
+def _doc_is_gpv(doc: dict) -> bool:
+    koment = (doc.get("koment") or doc.get("comment") or "").upper()
+    if "ГПВ" in koment:
+        return True
+    type_name = doc.get("type_name") or doc.get("typeName") or doc.get("typeOffName") or ""
+    if isinstance(type_name, str):
+        tn = type_name.lower()
+        if "погодин" in tn or "гпв" in tn:
+            return True
+    try:
+        return int(doc.get("switchSubReason") or 0) == 2
+    except (TypeError, ValueError):
+        return False
+
+
+def _doc_is_accident(doc: dict) -> bool:
+    if _doc_is_gpv(doc):
+        return False
+    try:
+        sub = int(doc.get("switchSubReason") or 0)
+    except (TypeError, ValueError):
+        sub = 0
+    try:
+        type_off = int(doc.get("typeOff")) if doc.get("typeOff") is not None else -1
+    except (TypeError, ValueError):
+        type_off = -1
+    if sub in (1, 3):
+        return True
+    if sub > 0:
+        return False
+    return type_off == 1
+
+
+def _doc_is_repair(doc: dict) -> bool:
+    if _doc_is_gpv(doc):
+        return False
+    src = (doc.get("_source") or doc.get("source") or "").lower()
+    if src in ("planeds", "pw_accident_planeds", "planned"):
+        return True
+    return not _doc_is_accident(doc)
+
+
+def _doc_is_target_city(doc: dict, city_name: str) -> bool:
+    if not city_name:
+        return False
+    city = doc.get("city") or {}
+    if not isinstance(city, dict):
+        return False
+    return (city.get("name") or "").strip().casefold() == city_name.casefold()
+
+
+def _doc_format_period(doc: dict) -> str:
+    start = _parse_dt(doc.get("dateEvent"))
+    if start is None:
+        return "період невідомий"
+    start = _wall_kyiv(start)
+    end = _parse_dt(doc.get("datePlanIn"))
+    if end is None:
+        return f"з {start.strftime('%H:%M %d.%m.%Y')}"
+    end = _wall_kyiv(end)
+    if start.date() == end.date():
+        return f"{start.strftime('%H:%M')}–{end.strftime('%H:%M')} {start.strftime('%d.%m.%Y')}"
+    return f"{start.strftime('%H:%M %d.%m')} – {end.strftime('%H:%M %d.%m.%Y')}"
+
+
+def collect_planned_windows(
+    accidents: List[dict],
+    planeds: List[dict],
+    now: datetime,
+    days_ahead: int = 2,
+) -> List[dict]:
+    """Збирає планові ремонти на сьогодні + days_ahead днів уперед, згруповані за часовими вікнами."""
+    city_name = (os.getenv("CITY_NAME") or "").strip()
+    if not city_name:
+        return []
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=KYIV)
+    today = now.astimezone(KYIV).date()
+    max_date = today + timedelta(days=days_ahead)
+
+    grouped: dict[Tuple[str, str, str], List[dict]] = defaultdict(list)
+    seen: set[Tuple[str, str, str, str, str]] = set()
+
+    def take(doc: dict) -> None:
+        if not _doc_is_target_city(doc, city_name) or not _doc_is_repair(doc):
+            return
+        start = _parse_dt(doc.get("dateEvent"))
+        if start is None:
+            return
+        start_wall = _wall_kyiv(start)
+        end = _parse_dt(doc.get("datePlanIn"))
+        end_wall = _wall_kyiv(end) if end is not None else None
+        if start_wall.date() > max_date:
+            return
+        if end_wall is not None and end_wall.date() < today:
+            return
+        if end_wall is None and start_wall.date() < today:
+            return
+
+        street_obj = doc.get("street") or {}
+        street = (
+            (street_obj.get("name") or "").strip()
+            if isinstance(street_obj, dict)
+            else ""
+        ) or (doc.get("streetName") or doc.get("street_name") or "").strip()
+        if not street:
+            return
+        raw_b = (doc.get("buildingNames") or "").strip()
+        buildings = "" if raw_b in ("", "0", "-", "—") else raw_b
+
+        from_iso = start_wall.isoformat(timespec="seconds")
+        to_iso = end_wall.isoformat(timespec="seconds") if end_wall is not None else ""
+        period = _doc_format_period(doc)
+        dedup_key = (from_iso, to_iso, period, street.casefold(), buildings)
+        if dedup_key in seen:
+            return
+        seen.add(dedup_key)
+
+        grouped[(from_iso, to_iso, period)].append(
+            {
+                "kind": "Ремонт",
+                "street": street,
+                "buildings": buildings,
+                "period": period,
+            }
+        )
+
+    for doc in planeds:
+        take(doc)
+    for doc in accidents:
+        if not _doc_is_accident(doc):
+            take(doc)
+
+    windows: List[dict] = []
+    for (from_iso, to_iso, period), rows in sorted(grouped.items()):
+        windows.append(
+            {
+                "from": from_iso,
+                "to": to_iso,
+                "p": period,
+                "rows": rows,
+            }
+        )
+    return windows
+
+
 def status_line(msg: str) -> None:
     """Лише службові лічильники. Адреси та вулиці сюди заборонені."""
     print(msg, flush=True)
@@ -305,6 +466,49 @@ def _resolve_buildings_path(data_dir: Path) -> Path | None:
     return next(data_dir.glob("*_buildings.geojson"), None)
 
 
+def _ref_int_id(value: object) -> int | None:
+    if isinstance(value, dict):
+        value = value.get("id") if value.get("id") is not None else value.get("@id")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value:
+        tail = value.rstrip("/").rsplit("/", 1)[-1]
+        try:
+            return int(tail)
+        except ValueError:
+            return None
+    return None
+
+
+def fetch_per_city_streets() -> dict[int, int] | None:
+    """Завантажує кількість вулиць по кожному city id з /pw_streets (для % нас. пункту в області)."""
+    if (os.getenv("SKIP_OBLAST_STREETS") or "").strip() == "1":
+        return None
+    api_base = (os.getenv("ZTOE_API_BASE") or "").rstrip("/")
+    if not api_base:
+        return None
+    import httpx
+
+    headers = {
+        "Accept": "application/ld+json",
+        "User-Agent": "ztoe-map-sync/1.1",
+    }
+    with httpx.Client(timeout=120, headers=headers) as client:
+        resp = client.get(f"{api_base}/pw_streets", params={"pagination": "false"})
+        resp.raise_for_status()
+        data = resp.json()
+        streets = data if isinstance(data, list) else list(data.get("hydra:member") or [])
+
+    per_city: dict[int, int] = defaultdict(int)
+    for st in streets:
+        if not isinstance(st, dict):
+            continue
+        cid = _ref_int_id(st.get("city"))
+        if cid is not None:
+            per_city[cid] += 1
+    return dict(per_city) if per_city else None
+
+
 def main() -> int:
     data_dir = Path(os.getenv("MAP_DATA_DIR") or (ROOT_DIR / "data" / "map_sync"))
     salt = salt_from_env()
@@ -340,6 +544,53 @@ def main() -> int:
 
     result = match_rows(rows, street_map, match_index, totals, salt, now=now)
     fresh_status = result["status"]
+
+    planned_windows = collect_planned_windows(accidents, planeds, now, days_ahead=2)
+    planned_slots: List[dict] = []
+    for win in planned_windows:
+        win_res = match_rows(win["rows"], street_map, match_index, totals, salt, now=now)
+        win_status = win_res["status"]
+        if not win_status["s"] and not win_status["b"]:
+            continue
+        slot: dict = {
+            "from": win["from"],
+            "s": win_status["s"],
+            "b": win_status["b"],
+        }
+        if win["to"]:
+            slot["to"] = win["to"]
+        if win["p"]:
+            slot["p"] = win["p"]
+        planned_slots.append(slot)
+    if planned_slots:
+        fresh_status["pl"] = planned_slots
+
+    oblast_totals_path = data_dir / "oblast_totals.json"
+    oblast_all_c = 0
+    oblast_pl_count = 0
+    if oblast_totals_path.is_file():
+        try:
+            oblast_totals = json.loads(oblast_totals_path.read_text(encoding="utf-8"))
+            per_city_streets: dict[int, int] | None = None
+            try:
+                per_city_streets = fetch_per_city_streets()
+            except Exception as exc:  # noqa: BLE001
+                status_line(f"ztoe_map_sync: pw_streets skipped {type(exc).__name__}")
+            oblast_status = build_oblast_status(
+                accidents,
+                planeds,
+                oblast_totals,
+                salt,
+                now,
+                per_city_streets=per_city_streets,
+                days_ahead=2,
+            )
+            if oblast_status:
+                fresh_status["o"] = oblast_status
+                oblast_all_c = int((oblast_status.get("all") or {}).get("oc") or 0)
+                oblast_pl_count = len(oblast_status.get("pl") or [])
+        except Exception as exc:  # noqa: BLE001
+            status_line(f"ztoe_map_sync: oblast skipped {type(exc).__name__}")
 
     private_out_path = (os.getenv("PRIVATE_OUT_PATH") or "").strip()
     if private_out_path:
@@ -384,6 +635,8 @@ def main() -> int:
     status_line(
         f"ztoe_map_sync: ok rows={len(rows)} "
         f"streets={len(fresh_status['s'])} buildings={len(fresh_status['b'])} "
+        f"planned_slots={len(planned_slots)} "
+        f"oblast_cities={oblast_all_c} oblast_pl={oblast_pl_count} "
         f"missing={len(result['missing'])} special={len(result['special'])} "
         f"new_streets={len(result['new_street_spellings'])} action={action}"
     )
