@@ -804,6 +804,85 @@ def fetch_per_city_streets() -> dict[int, int] | None:
     return dict(per_city) if per_city else None
 
 
+def collect_active_windows(
+    accidents: List[dict],
+    now: datetime,
+) -> List[dict]:
+    """Збирає активні на цей момент аварії та API ГПВ з /pw_accidents, щоб у прогнозі на поточний час була повна картина."""
+    city_name = (os.getenv("CITY_NAME") or "").strip()
+    if not city_name:
+        return []
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=KYIV)
+    now_kyiv = now.astimezone(KYIV)
+    today = now_kyiv.date()
+
+    grouped: dict[Tuple[str, str, str], List[dict]] = defaultdict(list)
+    seen: set[Tuple[str, str, str, str, str]] = set()
+
+    for doc in accidents:
+        if not _doc_is_target_city(doc, city_name):
+            continue
+        if not _doc_is_currently_active(doc, now):
+            continue
+        raw_b = (doc.get("buildingNames") or "").strip()
+        buildings = "" if raw_b in ("", "0", "-", "—") else raw_b
+        if not buildings:
+            continue
+        street_obj = doc.get("street") or {}
+        street = (
+            (street_obj.get("name") or "").strip()
+            if isinstance(street_obj, dict)
+            else ""
+        ) or (doc.get("streetName") or doc.get("street_name") or "").strip()
+        if not street:
+            continue
+
+        start = _parse_dt(doc.get("dateEvent"))
+        if start is None:
+            continue
+        start_wall = _wall_kyiv(start)
+        end = _parse_dt(doc.get("datePlanIn"))
+        if end is not None:
+            end_wall = _wall_kyiv(end)
+        else:
+            end_wall = start_wall.replace(hour=23, minute=59, second=59)
+
+        if end_wall.date() < today:
+            continue
+
+        from_iso = start_wall.isoformat(timespec="seconds")
+        to_iso = end_wall.isoformat(timespec="seconds")
+        period = _doc_format_period(doc)
+        kind = "ГПВ" if _doc_is_gpv(doc) else "Аварія"
+        dedup_key = (from_iso, to_iso, period, street.casefold(), buildings)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        grouped[(from_iso, to_iso, period)].append(
+            {
+                "kind": kind,
+                "street": street,
+                "buildings": buildings,
+                "period": period,
+                "_skip_report": True,
+            }
+        )
+
+    windows: List[dict] = []
+    for (from_iso, to_iso, period), rows in sorted(grouped.items()):
+        windows.append(
+            {
+                "from": from_iso,
+                "to": to_iso,
+                "p": period,
+                "rows": rows,
+            }
+        )
+    return windows
+
+
 def collect_30min_aggregated_planned_slots(
     accidents: List[dict],
     planeds: List[dict],
@@ -816,12 +895,13 @@ def collect_30min_aggregated_planned_slots(
     now: datetime,
     days_ahead: int = 2,
 ) -> List[dict]:
-    """Збирає планові ремонти та ГПВ на кілька днів уперед у форматі pl."""
+    """Збирає планові ремонти, ГПВ та активні аварії на кілька днів уперед у форматі pl."""
     repair_windows = collect_planned_windows(accidents, planeds, now, days_ahead=days_ahead)
     gpv_windows = collect_planned_gpv_windows(current_schedules, queue_index, now, days_ahead=days_ahead)
+    active_windows = collect_active_windows(accidents, now)
 
     combined: dict[Tuple[str, str, str], List[dict]] = defaultdict(list)
-    for w in [*repair_windows, *gpv_windows]:
+    for w in [*repair_windows, *gpv_windows, *active_windows]:
         key = (w.get("from", ""), w.get("to", ""), w.get("p", ""))
         for r in (w.get("rows") or []):
             combined[key].append(r)
