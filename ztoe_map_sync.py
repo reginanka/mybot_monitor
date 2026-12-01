@@ -861,26 +861,18 @@ def main() -> int:
     result = match_rows(all_rows, street_map, match_index, totals, salt, now=now)
     fresh_status = result["status"]
 
-    planned_windows = [
-        *collect_planned_windows(accidents, planeds, now, days_ahead=2),
-        *collect_planned_gpv_windows(current_schedules, queue_index, now, days_ahead=2),
-    ]
-    planned_slots: List[dict] = []
-    for win in planned_windows:
-        win_res = match_rows(win["rows"], street_map, match_index, totals, salt, now=now)
-        win_status = win_res["status"]
-        if not win_status["s"] and not win_status["b"]:
-            continue
-        slot: dict = {
-            "from": win["from"],
-            "s": win_status["s"],
-            "b": win_status["b"],
-        }
-        if win["to"]:
-            slot["to"] = win["to"]
-        if win["p"]:
-            slot["p"] = win["p"]
-        planned_slots.append(slot)
+    planned_slots = collect_30min_aggregated_planned_slots(
+        accidents,
+        planeds,
+        current_schedules,
+        queue_index,
+        street_map,
+        match_index,
+        totals,
+        salt,
+        now=now,
+        days_ahead=2,
+    )
     if planned_slots:
         fresh_status["pl"] = planned_slots
 
