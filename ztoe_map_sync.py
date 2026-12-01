@@ -33,7 +33,7 @@ import os
 import re
 import sys
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import List, Tuple
 
@@ -845,11 +845,10 @@ def collect_active_windows(
         end = _parse_dt(doc.get("datePlanIn"))
         if end is not None:
             end_wall = _wall_kyiv(end)
+            if end_wall <= now_kyiv or end_wall.date() < today:
+                end_wall = datetime.combine(today, time(23, 59, 59), tzinfo=KYIV)
         else:
-            end_wall = start_wall.replace(hour=23, minute=59, second=59)
-
-        if end_wall.date() < today:
-            continue
+            end_wall = datetime.combine(today, time(23, 59, 59), tzinfo=KYIV)
 
         from_iso = start_wall.isoformat(timespec="seconds")
         to_iso = end_wall.isoformat(timespec="seconds")
