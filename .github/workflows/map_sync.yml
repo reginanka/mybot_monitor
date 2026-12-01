@@ -1,6 +1,3 @@
-# Приклад workflow для публічного репозиторію mybot_monitor (.github/workflows/map_sync.yml)
-# Не містить жодних назв міст або адрес: довідники беруться з приватного репо мапи лише на час запуску.
-
 name: Map Status Sync
 
 on:
