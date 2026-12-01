@@ -46,7 +46,7 @@ if str(MAP_SYNC_SCRIPTS) not in sys.path:
 
 from hashutil import salt_from_env  # noqa: E402
 from match import build_match_index, match_rows  # noqa: E402
-from oblast import build_oblast_status  # noqa: E402
+from oblast import build_oblast_queue_index, build_oblast_status  # noqa: E402
 from push import publish_status  # noqa: E402
 
 try:
@@ -460,6 +460,21 @@ def _resolve_current_json_path() -> Path | None:
     return None
 
 
+def _resolve_addresses_dir_path() -> Path | None:
+    env_path = (os.getenv("ADDRESSES_DIR") or "").strip()
+    if env_path:
+        p = Path(env_path)
+        return p if p.exists() else None
+    for candidate in (
+        Path("data/addresses_directory"),
+        ROOT_DIR / "data" / "addresses_directory",
+        ROOT_DIR.parent / "data" / "addresses_directory",
+    ):
+        if (candidate / "shards").is_dir():
+            return candidate
+    return None
+
+
 def collect_schedule_gpv_rows(
     schedules: dict,
     queue_index: dict,
@@ -592,7 +607,11 @@ def collect_planned_gpv_windows(
 
             for start_m, end_m in merged:
                 from_iso = f"{ymd}T{_fmt_minutes_hhmm(start_m)}:00+02:00"
-                to_iso = f"{ymd}T{_fmt_minutes_hhmm(end_m)}:00+02:00"
+                to_iso = (
+                    f"{ymd}T23:59:59+02:00"
+                    if end_m >= 24 * 60
+                    else f"{ymd}T{_fmt_minutes_hhmm(end_m)}:00+02:00"
+                )
                 period = f"{_fmt_minutes_hhmm(start_m)}–{_fmt_minutes_hhmm(end_m)} {ddmmyyyy}"
 
                 for osm_key, numbers in streets_map.items():
@@ -1004,6 +1023,17 @@ def main() -> int:
     if oblast_totals_path.is_file():
         try:
             oblast_totals = json.loads(oblast_totals_path.read_text(encoding="utf-8"))
+            oblast_queue_index_path = data_dir / "oblast_queue_index.json"
+            oblast_queue_index: dict | None = None
+            if oblast_queue_index_path.is_file():
+                loaded_oqi = json.loads(oblast_queue_index_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_oqi, dict):
+                    oblast_queue_index = loaded_oqi
+            else:
+                addr_dir = _resolve_addresses_dir_path()
+                if addr_dir is not None:
+                    oblast_queue_index = build_oblast_queue_index(addr_dir)
+
             per_city_streets: dict[int, int] | None = None
             try:
                 per_city_streets = fetch_per_city_streets()
@@ -1017,6 +1047,8 @@ def main() -> int:
                 now,
                 per_city_streets=per_city_streets,
                 days_ahead=2,
+                current_schedules=current_schedules,
+                oblast_queue_index=oblast_queue_index,
             )
             if oblast_status:
                 fresh_status["o"] = oblast_status
