@@ -57,6 +57,8 @@ def _kind_code(raw_kind: object) -> str | None:
     text = str(raw_kind or "").strip().casefold()
     if not text:
         return None
+    if text in ("g", "gpv") or "гпв" in text or "погод" in text:
+        return "g"
     if text in ("a", "accident") or "авар" in text:
         return "a"
     if text in ("r", "repair", "planned") or "рем" in text or "план" in text:
@@ -65,15 +67,8 @@ def _kind_code(raw_kind: object) -> str | None:
 
 
 def _combine_kind_codes(codes: set[str]) -> str | None:
-    has_a = "a" in codes
-    has_r = "r" in codes
-    if has_a and has_r:
-        return "ar"
-    if has_a:
-        return "a"
-    if has_r:
-        return "r"
-    return None
+    ordered = [code for code in ("a", "r", "g") if code in codes]
+    return "".join(ordered) if ordered else None
 
 
 def _combine_periods(periods: list[str]) -> str | None:
@@ -119,6 +114,7 @@ def match_rows(
     api_numbers: dict[str, set[str]] = defaultdict(set)
     api_numbers_a: dict[str, set[str]] = defaultdict(set)
     api_numbers_r: dict[str, set[str]] = defaultdict(set)
+    api_numbers_g: dict[str, set[str]] = defaultdict(set)
     street_kinds: dict[str, set[str]] = defaultdict(set)
     street_periods: dict[str, list[str]] = defaultdict(list)
     building_kinds: dict[str, set[str]] = defaultdict(set)
@@ -128,17 +124,23 @@ def match_rows(
     off_buildings: set[str] = set()
     off_buildings_a: set[str] = set()
     off_buildings_r: set[str] = set()
+    off_buildings_g: set[str] = set()
     missing: list[str] = []
     special: list[str] = []
     new_spellings: list[str] = []
     seen_new: set[str] = set()
 
     for row in rows:
+        skip_report = bool(row.get("_skip_report"))
+        explicit_osm = str(row.get("osm_key") or "").strip()
         raw_street = row.get("street") or ""
-        dir_key, osm_key = _resolve_street(raw_street, street_map)
+        if explicit_osm:
+            dir_key, osm_key = explicit_osm, explicit_osm
+        else:
+            dir_key, osm_key = _resolve_street(raw_street, street_map)
         buildings_raw = row.get("buildings") or ""
         if dir_key is None or osm_key is None:
-            if buildings_raw.strip():
+            if not skip_report and buildings_raw.strip():
                 special.append(buildings_raw)
             continue
 
@@ -146,16 +148,28 @@ def match_rows(
         row_period = str(row.get("period") or "").strip()
 
         in_directory = osm_key in street_totals
-        if not in_directory and dir_key not in street_map and raw_street not in seen_new:
+        if (
+            not skip_report
+            and not explicit_osm
+            and not in_directory
+            and dir_key not in street_map
+            and raw_street not in seen_new
+        ):
             seen_new.add(raw_street)
             new_spellings.append(raw_street)
 
-        for part in buildings_raw.replace(";", ",").split(","):
-            part = part.strip()
-            if part and is_special_house(part):
-                special.append(part)
+        if not skip_report and buildings_raw:
+            for part in buildings_raw.replace(";", ",").split(","):
+                part = part.strip()
+                if part and is_special_house(part):
+                    special.append(part)
 
-        row_numbers = split_buildings_field(buildings_raw)
+        explicit_numbers = row.get("numbers")
+        if isinstance(explicit_numbers, list):
+            row_numbers = [str(n).strip() for n in explicit_numbers if str(n).strip()]
+        else:
+            row_numbers = split_buildings_field(buildings_raw)
+
         if row_numbers:
             if row_kind:
                 street_kinds[osm_key].add(row_kind)
@@ -169,6 +183,8 @@ def match_rows(
                 api_numbers_a[osm_key].add(number)
             elif row_kind == "r":
                 api_numbers_r[osm_key].add(number)
+            elif row_kind == "g":
+                api_numbers_g[osm_key].add(number)
             found = False
             for candidate in house_match_candidates(number):
                 hits = (match_index.get(osm_key) or {}).get(candidate) or []
@@ -178,6 +194,8 @@ def match_rows(
                         off_buildings_a.update(hits)
                     elif row_kind == "r":
                         off_buildings_r.update(hits)
+                    elif row_kind == "g":
+                        off_buildings_g.update(hits)
                     for b_hash in hits:
                         building_street_hash.setdefault(b_hash, street_h)
                         if row_kind:
@@ -186,7 +204,7 @@ def match_rows(
                             building_periods[b_hash].append(row_period)
                     found = True
                     break
-            if not found:
+            if not found and not skip_report:
                 missing.append(f"{osm_key}|{number}")
 
     def _compute_street_pct(numbers_map: dict[str, set[str]]) -> dict[str, float]:
@@ -205,6 +223,7 @@ def match_rows(
     street_pct = _compute_street_pct(api_numbers)
     street_pct_a = _compute_street_pct(api_numbers_a)
     street_pct_r = _compute_street_pct(api_numbers_r)
+    street_pct_g = _compute_street_pct(api_numbers_g)
 
     street_details: dict[str, dict[str, str]] = {}
     street_hash_map: dict[str, str] = {}
@@ -244,10 +263,17 @@ def match_rows(
             street_hash_map.get(key) or opaque_hash(salt, key): pct
             for key, pct in sorted(street_pct_r.items())
         }
+    if street_pct_g:
+        public["sg"] = {
+            street_hash_map.get(key) or opaque_hash(salt, key): pct
+            for key, pct in sorted(street_pct_g.items())
+        }
     if off_buildings_a:
         public["ba"] = sorted(off_buildings_a)
     if off_buildings_r:
         public["br"] = sorted(off_buildings_r)
+    if off_buildings_g:
+        public["bg"] = sorted(off_buildings_g)
     return {
         "status": public,
         "streets": street_pct,
