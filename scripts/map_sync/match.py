@@ -53,6 +53,57 @@ def _resolve_street(raw: str, street_map: dict[str, str]) -> tuple[str | None, s
     return key, street_map.get(key, key)
 
 
+def _kind_code(raw_kind: object) -> str | None:
+    text = str(raw_kind or "").strip().casefold()
+    if not text:
+        return None
+    if text in ("a", "accident") or "авар" in text:
+        return "a"
+    if text in ("r", "repair", "planned") or "рем" in text or "план" in text:
+        return "r"
+    return None
+
+
+def _combine_kind_codes(codes: set[str]) -> str | None:
+    has_a = "a" in codes
+    has_r = "r" in codes
+    if has_a and has_r:
+        return "ar"
+    if has_a:
+        return "a"
+    if has_r:
+        return "r"
+    return None
+
+
+def _combine_periods(periods: list[str]) -> str | None:
+    unique: list[str] = []
+    for raw in periods:
+        p = raw.strip()
+        if p and p not in unique:
+            unique.append(p)
+    if len(unique) > 1:
+        known = [p for p in unique if p != "період невідомий"]
+        if known:
+            unique = known
+    if not unique:
+        return None
+    return "; ".join(unique)
+
+
+def _format_detail(codes: set[str], periods: list[str]) -> dict[str, str] | None:
+    k = _combine_kind_codes(codes)
+    p = _combine_periods(periods)
+    if not k and not p:
+        return None
+    detail: dict[str, str] = {}
+    if k:
+        detail["k"] = k
+    if p:
+        detail["p"] = p
+    return detail
+
+
 def match_rows(
     rows: list[dict],
     street_map: dict[str, str],
@@ -66,6 +117,12 @@ def match_rows(
         now = now.replace(tzinfo=KYIV)
 
     api_numbers: dict[str, set[str]] = defaultdict(set)
+    street_kinds: dict[str, set[str]] = defaultdict(set)
+    street_periods: dict[str, list[str]] = defaultdict(list)
+    building_kinds: dict[str, set[str]] = defaultdict(set)
+    building_periods: dict[str, list[str]] = defaultdict(list)
+    building_street_hash: dict[str, str] = {}
+
     off_buildings: set[str] = set()
     missing: list[str] = []
     special: list[str] = []
@@ -81,6 +138,9 @@ def match_rows(
                 special.append(buildings_raw)
             continue
 
+        row_kind = _kind_code(row.get("kind"))
+        row_period = str(row.get("period") or "").strip()
+
         in_directory = osm_key in street_totals
         if not in_directory and dir_key not in street_map and raw_street not in seen_new:
             seen_new.add(raw_street)
@@ -91,13 +151,27 @@ def match_rows(
             if part and is_special_house(part):
                 special.append(part)
 
-        for number in split_buildings_field(buildings_raw):
+        row_numbers = split_buildings_field(buildings_raw)
+        if row_numbers:
+            if row_kind:
+                street_kinds[osm_key].add(row_kind)
+            if row_period:
+                street_periods[osm_key].append(row_period)
+
+        street_h = opaque_hash(salt, osm_key)
+        for number in row_numbers:
             api_numbers[osm_key].add(number)
             found = False
             for candidate in house_match_candidates(number):
                 hits = (match_index.get(osm_key) or {}).get(candidate) or []
                 if hits:
                     off_buildings.update(hits)
+                    for b_hash in hits:
+                        building_street_hash.setdefault(b_hash, street_h)
+                        if row_kind:
+                            building_kinds[b_hash].add(row_kind)
+                        if row_period:
+                            building_periods[b_hash].append(row_period)
                     found = True
                     break
             if not found:
@@ -114,12 +188,34 @@ def match_rows(
         if pct > 0:
             street_pct[osm_key] = pct
 
+    street_details: dict[str, dict[str, str]] = {}
+    street_hash_map: dict[str, str] = {}
+    for osm_key in sorted(street_pct):
+        s_hash = opaque_hash(salt, osm_key)
+        street_hash_map[osm_key] = s_hash
+        detail = _format_detail(street_kinds[osm_key], street_periods[osm_key])
+        if detail:
+            street_details[s_hash] = detail
+
+    building_details: dict[str, dict[str, str]] = {}
+    for b_hash in sorted(off_buildings):
+        b_detail = _format_detail(building_kinds[b_hash], building_periods[b_hash])
+        if not b_detail:
+            continue
+        s_hash = building_street_hash.get(b_hash, "")
+        if street_details.get(s_hash) != b_detail:
+            building_details[b_hash] = b_detail
+
     updated = now.astimezone(KYIV).isoformat(timespec="seconds")
-    public = {
+    public: dict = {
         "updated_at": updated,
-        "s": {opaque_hash(salt, key): pct for key, pct in sorted(street_pct.items())},
+        "s": {street_hash_map[key]: pct for key, pct in sorted(street_pct.items())},
         "b": sorted(off_buildings),
     }
+    if street_details:
+        public["d"] = street_details
+    if building_details:
+        public["bd"] = building_details
     return {
         "status": public,
         "streets": street_pct,

@@ -34,7 +34,12 @@ def decide_publish(previous: dict | None, fresh: dict, now: datetime) -> str:
     """create | changed | heartbeat | skip."""
     if previous is None:
         return "create"
-    if previous.get("s") != fresh.get("s") or previous.get("b") != fresh.get("b"):
+    if (
+        previous.get("s") != fresh.get("s")
+        or previous.get("b") != fresh.get("b")
+        or (previous.get("d") or {}) != (fresh.get("d") or {})
+        or (previous.get("bd") or {}) != (fresh.get("bd") or {})
+    ):
         return "changed"
     prev_ts = _parse_ts(str(previous.get("updated_at") or ""))
     if prev_ts is None or now - prev_ts >= HEARTBEAT:
@@ -43,17 +48,17 @@ def decide_publish(previous: dict | None, fresh: dict, now: datetime) -> str:
 
 
 def payload_for(action: str, previous: dict | None, fresh: dict) -> dict:
-    if action == "heartbeat" and previous is not None:
-        return {
-            "updated_at": fresh["updated_at"],
-            "s": previous.get("s") or {},
-            "b": previous.get("b") or [],
-        }
-    return {
+    source = previous if action == "heartbeat" and previous is not None else fresh
+    out: dict[str, Any] = {
         "updated_at": fresh["updated_at"],
-        "s": fresh.get("s") or {},
-        "b": fresh.get("b") or [],
+        "s": source.get("s") or {},
+        "b": source.get("b") or [],
     }
+    if source.get("d"):
+        out["d"] = source["d"]
+    if source.get("bd"):
+        out["bd"] = source["bd"]
+    return out
 
 
 def github_get_file(repo: str, path: str, token: str, branch: str = "main") -> dict | None:
