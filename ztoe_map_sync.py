@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -94,6 +95,11 @@ except ModuleNotFoundError:
         return sub, type_off
 
     def _is_gpv(doc: dict) -> bool:
+        sub, _ = _sub_and_type(doc)
+        if sub == 2:
+            return True
+        if sub in (1, 3):
+            return False
         koment = (doc.get("koment") or doc.get("comment") or "").upper()
         if "ГПВ" in koment:
             return True
@@ -102,8 +108,7 @@ except ModuleNotFoundError:
             tn = type_name.lower()
             if "погодин" in tn or "гпв" in tn:
                 return True
-        sub, _ = _sub_and_type(doc)
-        return sub == 2
+        return False
 
     def _is_real_accident(doc: dict) -> bool:
         if _is_gpv(doc):
@@ -262,6 +267,14 @@ def _wall_kyiv(dt: datetime) -> datetime:
 
 
 def _doc_is_gpv(doc: dict) -> bool:
+    try:
+        sub = int(doc.get("switchSubReason") or 0)
+    except (TypeError, ValueError):
+        sub = 0
+    if sub == 2:
+        return True
+    if sub in (1, 3):
+        return False
     koment = (doc.get("koment") or doc.get("comment") or "").upper()
     if "ГПВ" in koment:
         return True
@@ -270,10 +283,7 @@ def _doc_is_gpv(doc: dict) -> bool:
         tn = type_name.lower()
         if "погодин" in tn or "гпв" in tn:
             return True
-    try:
-        return int(doc.get("switchSubReason") or 0) == 2
-    except (TypeError, ValueError):
-        return False
+    return False
 
 
 def _doc_is_accident(doc: dict) -> bool:
@@ -324,6 +334,200 @@ def _doc_format_period(doc: dict) -> str:
     if start.date() == end.date():
         return f"{start.strftime('%H:%M')}–{end.strftime('%H:%M')} {start.strftime('%d.%m.%Y')}"
     return f"{start.strftime('%H:%M %d.%m')} – {end.strftime('%H:%M %d.%m.%Y')}"
+
+
+def _doc_is_currently_active(doc: dict, now: datetime) -> bool:
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=KYIV)
+    now_utc = now.astimezone(timezone.utc)
+    start = _parse_dt(doc.get("dateEvent"))
+    end = _parse_dt(doc.get("datePlanIn"))
+    if start is None:
+        return False
+    if _wall_kyiv(start).astimezone(timezone.utc) > now_utc:
+        return False
+    if end is None:
+        return True
+    return _wall_kyiv(end).astimezone(timezone.utc) >= now_utc
+
+
+def collect_api_gpv_rows(accidents: List[dict], now: datetime) -> List[dict]:
+    """Збирає активні зараз записи ГПВ з /pw_accidents лише для CITY_NAME."""
+    city_name = (os.getenv("CITY_NAME") or "").strip()
+    if not city_name:
+        return []
+    seen: set[Tuple[str, str, str]] = set()
+    rows: List[dict] = []
+    for doc in accidents:
+        if not _doc_is_target_city(doc, city_name):
+            continue
+        if not _doc_is_gpv(doc):
+            continue
+        if not _doc_is_currently_active(doc, now):
+            continue
+        raw_b = (doc.get("buildingNames") or "").strip()
+        buildings = "" if raw_b in ("", "0", "-", "—") else raw_b
+        if not buildings:
+            continue
+        street_obj = doc.get("street") or {}
+        street = (
+            (street_obj.get("name") or "").strip()
+            if isinstance(street_obj, dict)
+            else ""
+        ) or (doc.get("streetName") or doc.get("street_name") or "").strip()
+        if not street:
+            continue
+        period = _doc_format_period(doc)
+        key = (street.casefold(), buildings, period)
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append(
+            {
+                "kind": "ГПВ",
+                "street": street,
+                "buildings": buildings,
+                "period": period,
+                "koment": (doc.get("koment") or doc.get("comment") or "").strip(),
+                "_skip_report": True,
+            }
+        )
+    return rows
+
+
+def _normalize_schedule_ymd(raw: object) -> str:
+    text = str(raw or "").strip()[:10]
+    for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d.%m.%y"):
+        try:
+            return datetime.strptime(text, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return ""
+
+
+def _parse_hhmm_minutes(raw: str) -> int | None:
+    text = raw.strip()
+    if not text:
+        return None
+    if ":" in text:
+        m = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+        if not m:
+            return None
+        hh, mm = int(m.group(1)), int(m.group(2))
+    elif re.fullmatch(r"\d{4}", text):
+        hh, mm = int(text[:2]), int(text[2:])
+    else:
+        return None
+    if mm > 59 or hh > 24 or (hh == 24 and mm != 0):
+        return None
+    return hh * 60 + mm
+
+
+def _parse_schedule_span(raw_span: object) -> Tuple[int, int] | None:
+    span = str(raw_span or "").strip()
+    if "-" not in span:
+        return None
+    left, right = span.split("-", 1)
+    start_m = _parse_hhmm_minutes(left)
+    end_m = _parse_hhmm_minutes(right)
+    if start_m is None or end_m is None:
+        return None
+    if end_m == 0 and start_m > 0:
+        end_m = 24 * 60
+    if end_m <= start_m:
+        return None
+    return start_m, end_m
+
+
+def _fmt_minutes_hhmm(total: int) -> str:
+    if total >= 24 * 60:
+        return "24:00"
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def _resolve_current_json_path() -> Path | None:
+    env_path = (os.getenv("GPV_CURRENT_PATH") or "").strip()
+    if env_path:
+        p = Path(env_path)
+        return p if p.is_file() else None
+    for candidate in (
+        Path("data/current.json"),
+        ROOT_DIR / "data" / "current.json",
+        ROOT_DIR.parent / "data" / "current.json",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def collect_schedule_gpv_rows(
+    schedules: dict,
+    queue_index: dict,
+    now: datetime,
+) -> List[dict]:
+    """Збирає активні зараз реальні відключення за графіком черг (data/current.json)."""
+    if not isinstance(schedules, dict) or not isinstance(queue_index, dict):
+        return []
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=KYIV)
+    now_kyiv = now.astimezone(KYIV)
+    today_ymd = now_kyiv.strftime("%Y-%m-%d")
+    today_ddmmyyyy = now_kyiv.strftime("%d.%m.%Y")
+    now_min = now_kyiv.hour * 60 + now_kyiv.minute
+
+    rows: List[dict] = []
+    for queue_key, records in schedules.items():
+        if not isinstance(records, list):
+            continue
+        streets_map = queue_index.get(str(queue_key).strip())
+        if not isinstance(streets_map, dict) or not streets_map:
+            continue
+
+        red_spans: List[Tuple[int, int]] = []
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            if str(rec.get("color") or "").strip().lower() != "red":
+                continue
+            if _normalize_schedule_ymd(rec.get("date")) != today_ymd:
+                continue
+            parsed = _parse_schedule_span(rec.get("span"))
+            if parsed is not None:
+                red_spans.append(parsed)
+
+        if not red_spans:
+            continue
+
+        red_spans.sort()
+        merged: List[List[int]] = [[red_spans[0][0], red_spans[0][1]]]
+        for a, b in red_spans[1:]:
+            if a <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+
+        active_window: Tuple[int, int] | None = None
+        for a, b in merged:
+            if a <= now_min < b:
+                active_window = (a, b)
+                break
+        if active_window is None:
+            continue
+
+        period = f"{_fmt_minutes_hhmm(active_window[0])}–{_fmt_minutes_hhmm(active_window[1])} {today_ddmmyyyy}"
+        for osm_key, numbers in streets_map.items():
+            if not isinstance(numbers, list) or not numbers:
+                continue
+            rows.append(
+                {
+                    "kind": "ГПВ",
+                    "osm_key": str(osm_key),
+                    "numbers": [str(n) for n in numbers if str(n).strip()],
+                    "period": period,
+                    "_skip_report": True,
+                }
+            )
+    return rows
 
 
 def collect_planned_windows(
@@ -538,11 +742,32 @@ def main() -> int:
                 raise FileNotFoundError("match_index.json")
             buildings_fc = json.loads(buildings_path.read_text(encoding="utf-8"))
             match_index = build_match_index(buildings_fc)
+
+        queue_index_path = data_dir / "queue_index.json"
+        queue_index = (
+            json.loads(queue_index_path.read_text(encoding="utf-8"))
+            if queue_index_path.is_file()
+            else {}
+        )
     except Exception as exc:  # noqa: BLE001
         status_line(f"ztoe_map_sync: load data failed {type(exc).__name__}")
         return 1
 
-    result = match_rows(rows, street_map, match_index, totals, salt, now=now)
+    current_schedules: dict = {}
+    current_json_path = _resolve_current_json_path()
+    if current_json_path is not None:
+        try:
+            loaded_schedules = json.loads(current_json_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_schedules, dict):
+                current_schedules = loaded_schedules
+        except Exception as exc:  # noqa: BLE001
+            status_line(f"ztoe_map_sync: current.json skipped {type(exc).__name__}")
+
+    schedule_gpv_rows = collect_schedule_gpv_rows(current_schedules, queue_index, now)
+    api_gpv_rows = collect_api_gpv_rows(accidents, now)
+    all_rows = [*rows, *schedule_gpv_rows, *api_gpv_rows]
+
+    result = match_rows(all_rows, street_map, match_index, totals, salt, now=now)
     fresh_status = result["status"]
 
     planned_windows = collect_planned_windows(accidents, planeds, now, days_ahead=2)
@@ -632,8 +857,12 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001
             status_line(f"ztoe_map_sync: report failed {type(exc).__name__}")
 
+    gpv_streets_count = len(fresh_status.get("sg") or {})
+    gpv_buildings_count = len(fresh_status.get("bg") or [])
     status_line(
         f"ztoe_map_sync: ok rows={len(rows)} "
+        f"gpv_rows={len(schedule_gpv_rows) + len(api_gpv_rows)} "
+        f"gpv_streets={gpv_streets_count} gpv_buildings={gpv_buildings_count} "
         f"streets={len(fresh_status['s'])} buildings={len(fresh_status['b'])} "
         f"planned_slots={len(planned_slots)} "
         f"oblast_cities={oblast_all_c} oblast_pl={oblast_pl_count} "
