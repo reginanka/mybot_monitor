@@ -117,6 +117,8 @@ def match_rows(
         now = now.replace(tzinfo=KYIV)
 
     api_numbers: dict[str, set[str]] = defaultdict(set)
+    api_numbers_a: dict[str, set[str]] = defaultdict(set)
+    api_numbers_r: dict[str, set[str]] = defaultdict(set)
     street_kinds: dict[str, set[str]] = defaultdict(set)
     street_periods: dict[str, list[str]] = defaultdict(list)
     building_kinds: dict[str, set[str]] = defaultdict(set)
@@ -124,6 +126,8 @@ def match_rows(
     building_street_hash: dict[str, str] = {}
 
     off_buildings: set[str] = set()
+    off_buildings_a: set[str] = set()
+    off_buildings_r: set[str] = set()
     missing: list[str] = []
     special: list[str] = []
     new_spellings: list[str] = []
@@ -161,11 +165,19 @@ def match_rows(
         street_h = opaque_hash(salt, osm_key)
         for number in row_numbers:
             api_numbers[osm_key].add(number)
+            if row_kind == "a":
+                api_numbers_a[osm_key].add(number)
+            elif row_kind == "r":
+                api_numbers_r[osm_key].add(number)
             found = False
             for candidate in house_match_candidates(number):
                 hits = (match_index.get(osm_key) or {}).get(candidate) or []
                 if hits:
                     off_buildings.update(hits)
+                    if row_kind == "a":
+                        off_buildings_a.update(hits)
+                    elif row_kind == "r":
+                        off_buildings_r.update(hits)
                     for b_hash in hits:
                         building_street_hash.setdefault(b_hash, street_h)
                         if row_kind:
@@ -177,16 +189,22 @@ def match_rows(
             if not found:
                 missing.append(f"{osm_key}|{number}")
 
-    street_pct: dict[str, float] = {}
-    for osm_key, numbers in api_numbers.items():
-        total = street_totals.get(osm_key)
-        if not total:
-            pct = 100.0 if numbers else 0.0
-        else:
-            pct = 100.0 * len(numbers) / total
-        pct = max(0.0, min(100.0, round(pct, 1)))
-        if pct > 0:
-            street_pct[osm_key] = pct
+    def _compute_street_pct(numbers_map: dict[str, set[str]]) -> dict[str, float]:
+        out_pct: dict[str, float] = {}
+        for osm_key, numbers in numbers_map.items():
+            total = street_totals.get(osm_key)
+            if not total:
+                pct = 100.0 if numbers else 0.0
+            else:
+                pct = 100.0 * len(numbers) / total
+            pct = max(0.0, min(100.0, round(pct, 1)))
+            if pct > 0:
+                out_pct[osm_key] = pct
+        return out_pct
+
+    street_pct = _compute_street_pct(api_numbers)
+    street_pct_a = _compute_street_pct(api_numbers_a)
+    street_pct_r = _compute_street_pct(api_numbers_r)
 
     street_details: dict[str, dict[str, str]] = {}
     street_hash_map: dict[str, str] = {}
@@ -216,6 +234,20 @@ def match_rows(
         public["d"] = street_details
     if building_details:
         public["bd"] = building_details
+    if street_pct_a:
+        public["sa"] = {
+            street_hash_map.get(key) or opaque_hash(salt, key): pct
+            for key, pct in sorted(street_pct_a.items())
+        }
+    if street_pct_r:
+        public["sr"] = {
+            street_hash_map.get(key) or opaque_hash(salt, key): pct
+            for key, pct in sorted(street_pct_r.items())
+        }
+    if off_buildings_a:
+        public["ba"] = sorted(off_buildings_a)
+    if off_buildings_r:
+        public["br"] = sorted(off_buildings_r)
     return {
         "status": public,
         "streets": street_pct,

@@ -30,17 +30,22 @@ def _parse_ts(value: str) -> datetime | None:
     return dt
 
 
+_OPTIONAL_DICT_KEYS = ("d", "bd", "sa", "sr", "o")
+_OPTIONAL_LIST_KEYS = ("ba", "br", "pl")
+
+
 def decide_publish(previous: dict | None, fresh: dict, now: datetime) -> str:
     """create | changed | heartbeat | skip."""
     if previous is None:
         return "create"
-    if (
-        previous.get("s") != fresh.get("s")
-        or previous.get("b") != fresh.get("b")
-        or (previous.get("d") or {}) != (fresh.get("d") or {})
-        or (previous.get("bd") or {}) != (fresh.get("bd") or {})
-    ):
+    if previous.get("s") != fresh.get("s") or previous.get("b") != fresh.get("b"):
         return "changed"
+    for key in _OPTIONAL_DICT_KEYS:
+        if (previous.get(key) or {}) != (fresh.get(key) or {}):
+            return "changed"
+    for key in _OPTIONAL_LIST_KEYS:
+        if (previous.get(key) or []) != (fresh.get(key) or []):
+            return "changed"
     prev_ts = _parse_ts(str(previous.get("updated_at") or ""))
     if prev_ts is None or now - prev_ts >= HEARTBEAT:
         return "heartbeat"
@@ -54,10 +59,9 @@ def payload_for(action: str, previous: dict | None, fresh: dict) -> dict:
         "s": source.get("s") or {},
         "b": source.get("b") or [],
     }
-    if source.get("d"):
-        out["d"] = source["d"]
-    if source.get("bd"):
-        out["bd"] = source["bd"]
+    for key in (*_OPTIONAL_DICT_KEYS, *_OPTIONAL_LIST_KEYS):
+        if source.get(key):
+            out[key] = source[key]
     return out
 
 
