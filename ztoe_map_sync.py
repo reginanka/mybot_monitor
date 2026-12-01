@@ -530,6 +530,97 @@ def collect_schedule_gpv_rows(
     return rows
 
 
+def collect_planned_gpv_windows(
+    schedules: dict,
+    queue_index: dict,
+    now: datetime,
+    days_ahead: int = 2,
+) -> List[dict]:
+    """Збирає прогнозовані вікна ГПВ з data/current.json на сьогодні + days_ahead днів уперед для 'Планові'."""
+    if not isinstance(schedules, dict) or not isinstance(queue_index, dict):
+        return []
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=KYIV)
+    now_kyiv = now.astimezone(KYIV)
+    today = now_kyiv.date()
+    max_date = today + timedelta(days=days_ahead)
+
+    grouped: dict[Tuple[str, str, str], List[dict]] = defaultdict(list)
+
+    for queue_key, records in schedules.items():
+        if not isinstance(records, list):
+            continue
+        streets_map = queue_index.get(str(queue_key).strip())
+        if not isinstance(streets_map, dict) or not streets_map:
+            continue
+
+        spans_by_date: dict[str, List[Tuple[int, int]]] = defaultdict(list)
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            if str(rec.get("color") or "").strip().lower() != "red":
+                continue
+            ymd = _normalize_schedule_ymd(rec.get("date"))
+            if not ymd:
+                continue
+            try:
+                d_obj = datetime.strptime(ymd, "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            if d_obj < today or d_obj > max_date:
+                continue
+            parsed = _parse_schedule_span(rec.get("span"))
+            if parsed is not None:
+                spans_by_date[ymd].append(parsed)
+
+        for ymd, spans in spans_by_date.items():
+            if not spans:
+                continue
+            spans.sort()
+            merged: List[List[int]] = [[spans[0][0], spans[0][1]]]
+            for a, b in spans[1:]:
+                if a <= merged[-1][1]:
+                    merged[-1][1] = max(merged[-1][1], b)
+                else:
+                    merged.append([a, b])
+
+            try:
+                dt_obj = datetime.strptime(ymd, "%Y-%m-%d")
+                ddmmyyyy = dt_obj.strftime("%d.%m.%Y")
+            except ValueError:
+                ddmmyyyy = ymd
+
+            for start_m, end_m in merged:
+                from_iso = f"{ymd}T{_fmt_minutes_hhmm(start_m)}:00+02:00"
+                to_iso = f"{ymd}T{_fmt_minutes_hhmm(end_m)}:00+02:00"
+                period = f"{_fmt_minutes_hhmm(start_m)}–{_fmt_minutes_hhmm(end_m)} {ddmmyyyy}"
+
+                for osm_key, numbers in streets_map.items():
+                    if not isinstance(numbers, list) or not numbers:
+                        continue
+                    grouped[(from_iso, to_iso, period)].append(
+                        {
+                            "kind": "ГПВ",
+                            "osm_key": str(osm_key),
+                            "numbers": [str(n) for n in numbers if str(n).strip()],
+                            "period": period,
+                            "_skip_report": True,
+                        }
+                    )
+
+    windows: List[dict] = []
+    for (from_iso, to_iso, period), rows in sorted(grouped.items()):
+        windows.append(
+            {
+                "from": from_iso,
+                "to": to_iso,
+                "p": period,
+                "rows": rows,
+            }
+        )
+    return windows
+
+
 def collect_planned_windows(
     accidents: List[dict],
     planeds: List[dict],
@@ -770,7 +861,10 @@ def main() -> int:
     result = match_rows(all_rows, street_map, match_index, totals, salt, now=now)
     fresh_status = result["status"]
 
-    planned_windows = collect_planned_windows(accidents, planeds, now, days_ahead=2)
+    planned_windows = [
+        *collect_planned_windows(accidents, planeds, now, days_ahead=2),
+        *collect_planned_gpv_windows(current_schedules, queue_index, now, days_ahead=2),
+    ]
     planned_slots: List[dict] = []
     for win in planned_windows:
         win_res = match_rows(win["rows"], street_map, match_index, totals, salt, now=now)
