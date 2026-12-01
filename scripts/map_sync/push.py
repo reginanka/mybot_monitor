@@ -30,8 +30,8 @@ def _parse_ts(value: str) -> datetime | None:
     return dt
 
 
-_OPTIONAL_DICT_KEYS = ("d", "bd", "sa", "sr", "sg", "o")
-_OPTIONAL_LIST_KEYS = ("ba", "br", "bg", "pl")
+_OPTIONAL_DICT_KEYS = ("d", "bd", "sa", "sr", "o")
+_OPTIONAL_LIST_KEYS = ("ba", "br", "pl")
 
 
 def decide_publish(previous: dict | None, fresh: dict, now: datetime) -> str:
@@ -103,9 +103,10 @@ def github_put_file(
     import httpx
 
     url = f"https://api.github.com/repos/{repo}/contents/{path}"
-    encoded = base64.b64encode(
-        json.dumps(content, ensure_ascii=False, indent=2).encode("utf-8")
-    ).decode("ascii")
+    serialized = json.dumps(content, ensure_ascii=False, indent=2)
+    if len(serialized.encode("utf-8")) > 700_000:
+        serialized = json.dumps(content, ensure_ascii=False, separators=(",", ":"))
+    encoded = base64.b64encode(serialized.encode("utf-8")).decode("ascii")
     body: dict[str, Any] = {
         "message": "status",
         "content": encoded,
