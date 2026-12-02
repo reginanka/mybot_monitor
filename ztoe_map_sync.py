@@ -44,9 +44,14 @@ if str(ROOT_DIR) not in sys.path:
 if str(MAP_SYNC_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(MAP_SYNC_SCRIPTS))
 
-from hashutil import salt_from_env  # noqa: E402
+from hashutil import opaque_hash, salt_from_env  # noqa: E402
 from match import build_match_index, match_rows  # noqa: E402
-from oblast import build_oblast_queue_index, build_oblast_status  # noqa: E402
+from oblast import (  # noqa: E402
+    build_oblast_queue_index,
+    build_oblast_status,
+    norm_oblast_key,
+    strip_settlement_prefix,
+)
 from push import publish_status  # noqa: E402
 
 try:
@@ -945,6 +950,118 @@ def collect_30min_aggregated_planned_slots(
     return result_slots
 
 
+def _compute_city_off_pct(streets_pct: dict, total_streets: int) -> float:
+    if total_streets <= 0 or not isinstance(streets_pct, dict) or not streets_pct:
+        return 0.0
+    total = 0.0
+    for raw in streets_pct.values():
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if val > 0:
+            total += min(100.0, val)
+    return min(100.0, round(total / total_streets, 1))
+
+
+def _filter_city_streets_by_kind(fresh_status: dict, target: str) -> dict[str, float]:
+    explicit_key = {"a": "sa", "r": "sr", "g": "sg"}[target]
+    explicit = fresh_status.get(explicit_key)
+    if isinstance(explicit, dict):
+        return explicit
+    details = fresh_status.get("d") or {}
+    out: dict[str, float] = {}
+    for sh, pct in (fresh_status.get("s") or {}).items():
+        det = details.get(sh)
+        kind = str(det.get("k") or "").lower() if isinstance(det, dict) else ""
+        if target in kind:
+            out[sh] = pct
+    return out
+
+
+def _sync_city_pct_in_oblast(
+    fresh_status: dict,
+    oblast_status: dict,
+    total_city_streets: int,
+    salt: str,
+    city_name: str,
+) -> None:
+    """Вирівнює відсоток цільового міста в o.{all,a,r,g,pl}.d з міським підрахунком."""
+    city_sk = strip_settlement_prefix(norm_oblast_key(city_name))
+    if not city_sk or total_city_streets <= 0 or not isinstance(oblast_status, dict):
+        return
+    h_city = opaque_hash(salt, f"zh|s|{city_sk}")
+
+    def _apply_to_slice(sl: object, city_pct: float) -> None:
+        if not isinstance(sl, dict):
+            return
+        d = sl.get("d")
+        if not isinstance(d, dict):
+            d = {}
+        had = h_city in d
+        if city_pct > 0:
+            d[h_city] = city_pct
+            sl["d"] = d
+            if not had:
+                sl["oc"] = max(int(sl.get("oc") or 0) + 1, len(d))
+        elif had:
+            d.pop(h_city, None)
+            sl["oc"] = max(0, int(sl.get("oc") or 0) - 1)
+
+    _apply_to_slice(
+        oblast_status.get("all"),
+        _compute_city_off_pct(fresh_status.get("s") or {}, total_city_streets),
+    )
+    for kind_code in ("a", "r", "g"):
+        _apply_to_slice(
+            oblast_status.get(kind_code),
+            _compute_city_off_pct(
+                _filter_city_streets_by_kind(fresh_status, kind_code),
+                total_city_streets,
+            ),
+        )
+
+    city_pl = fresh_status.get("pl") or []
+    oblast_pl = oblast_status.get("pl") or []
+    if isinstance(oblast_pl, list):
+        parsed_city_pl = []
+        for win in city_pl:
+            if not isinstance(win, dict):
+                continue
+            cf = _parse_dt(win.get("from"))
+            if cf is None:
+                continue
+            ct = _parse_dt(win.get("to"))
+            parsed_city_pl.append((cf, ct, win.get("s") or {}))
+
+        for o_slot in oblast_pl:
+            if not isinstance(o_slot, dict):
+                continue
+            sf = _parse_dt(o_slot.get("from"))
+            if sf is None:
+                continue
+            st = _parse_dt(o_slot.get("to"))
+            probe = sf + (st - sf) / 2 if (st is not None and st > sf) else sf
+
+            merged_s: dict[str, float] = {}
+            for cf, ct, s_map in parsed_city_pl:
+                if probe < cf:
+                    continue
+                if ct is not None:
+                    inclusive_end = (ct == cf) or (ct.second == 59)
+                    if (probe > ct) if inclusive_end else (probe >= ct):
+                        continue
+                for sh, raw_pct in s_map.items():
+                    try:
+                        val = max(0.0, min(100.0, float(raw_pct)))
+                    except (TypeError, ValueError):
+                        continue
+                    if val > merged_s.get(sh, 0.0):
+                        merged_s[sh] = val
+
+            _apply_to_slice(o_slot, _compute_city_off_pct(merged_s, total_city_streets))
+
+
 def main() -> int:
     data_dir = Path(os.getenv("MAP_DATA_DIR") or (ROOT_DIR / "data" / "map_sync"))
     salt = salt_from_env()
@@ -1051,6 +1168,15 @@ def main() -> int:
                 oblast_queue_index=oblast_queue_index,
             )
             if oblast_status:
+                city_name = (os.getenv("CITY_NAME") or "").strip()
+                total_city_streets = int(oblast_totals.get("city_streets_count") or 0) or len(totals)
+                _sync_city_pct_in_oblast(
+                    fresh_status,
+                    oblast_status,
+                    total_city_streets,
+                    salt,
+                    city_name,
+                )
                 fresh_status["o"] = oblast_status
                 oblast_all_c = int((oblast_status.get("all") or {}).get("oc") or 0)
                 oblast_pl_count = len(oblast_status.get("pl") or [])
