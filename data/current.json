@@ -2426,7 +2426,7 @@
       "queue_key": "4.1",
       "date": "05.12.2026",
       "span": "06:30-07:00",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 4,
@@ -2812,7 +2812,7 @@
       "queue_key": "4.2",
       "date": "05.12.2026",
       "span": "06:30-07:00",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 4,
@@ -2820,7 +2820,7 @@
       "queue_key": "4.2",
       "date": "05.12.2026",
       "span": "07:00-07:30",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 4,
@@ -2828,7 +2828,7 @@
       "queue_key": "4.2",
       "date": "05.12.2026",
       "span": "07:30-08:00",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 4,
