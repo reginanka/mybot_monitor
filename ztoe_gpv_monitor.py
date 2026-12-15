@@ -11,12 +11,14 @@
   2. Лишаємо лише ГПВ: switchSubReason=2, або «ГПВ» у koment і це не ГАВ/СГАВ.
   3. Місто + вулиця + будинок, як у моніторі аварій (033 ≡ 33, 33а ≡ 33А).
      Порожній buildingNames на конкретний будинок не розмазуємо.
-  4. Далі:
-     - черга є, кожне вікно ГПВ входить у slots цієї черги на цей день
-       (до хвилини, не «списки рівні») → тиша;
-     - черга є, день графіка відомий, а вікна в слотах немає
-       (інші години або слотів на день порожньо) → «не збігається»;
-     - no_gpv / «не вимикають, крім аварійних» → «з’явилось погодинне»;
+  4. Далі покриття вікна ГПВ = слоти черги на цей день ∪ аварії ∪ ремонти
+     ∪ інші оперативні на ту саму адресу (той самий /pw_accidents).
+     Вікно цілком усередині — тиша. Стирчить за межі — сповіщення
+     «раптові / стрибки» і зведений графік (погодинні + аварійні +
+     ремонтні + ГПВ). Повне накладання на ремонт/аварію саме по собі
+     не є розбіжністю.
+     - no_gpv / «не вимикають, крім аварійних»: покриття лише аварії/ремонти;
+       якщо ГПВ стирчить — «з’явилось».
      - черга ще порожня (довідник не проставив) → пропуск, це не no_gpv.
   5. Графік у queue_schedules є лише на дати з документа (сьогодні і, якщо
      є, завтра). Інший день, немає документа або date не той → пропуск,
@@ -72,6 +74,7 @@ NO_GPV_MARKERS = (
 GPV_HORIZON_DAYS = int(os.getenv("GPV_HORIZON_DAYS", "1"))
 GPV_NOTIFIED_TTL_DAYS = max(1, int(os.getenv("GPV_NOTIFIED_TTL_DAYS", "7")))
 GPV_COLLECTION = os.getenv("GPV_NOTIFIED_COLLECTION", "user_gpv_notified")
+GPV_WINDOWS_COLLECTION = os.getenv("GPV_WINDOWS_COLLECTION", "gpv_windows")
 GPV_LOG_THREAD_ID = int(os.getenv("GPV_LOG_THREAD_ID", "155"))
 GPV_LOG_THREAD_ALERT_ID = int(os.getenv("GPV_LOG_THREAD_ALERT_ID", "17725"))
 TG_TEXT_LIMIT = 4096
@@ -369,6 +372,95 @@ def is_gpv_record(outage: dict) -> bool:
     return "ГПВ" in (outage.get("koment") or "").upper()
 
 
+def classify_cover(outage: dict) -> Optional[str]:
+    """Аварія / ремонт / інше, якими ГПВ можна пояснити. Сам ГПВ — None.
+
+    Як у bot_notify._classify_outage: sub 1 і 3 — аварійні, typeOff 0/3 — ремонт,
+    typeOff 1 — аварія, typeOff 2 — інші оперативні.
+    """
+    if is_gpv_record(outage):
+        return None
+    sub = _switch_sub_reason(outage)
+    if sub in (SUBREASON_GAV, SUBREASON_SGAV):
+        return "emergency"
+    if sub > 0:
+        return "other"
+    try:
+        t = int(outage.get("typeOff"))
+    except (TypeError, ValueError):
+        t = -1
+    if t == 1:
+        return "emergency"
+    if t in (0, 3):
+        return "repair"
+    if t == 2:
+        return "other"
+    koment = (outage.get("koment") or "").upper()
+    if "АВАР" in koment:
+        return "emergency"
+    if "РЕМОНТ" in koment:
+        return "repair"
+    return None
+
+
+def collect_cover_slots(
+    outages: Sequence[dict], addr: dict, ymd: str,
+) -> Tuple[List[Slot], List[Slot], List[Slot]]:
+    """Аварійні, ремонтні й інші вікна цієї адреси на день (не ГПВ)."""
+    street_id = addr.get("street_id") or addr.get("streetId")
+    street_name = (addr.get("street_name") or addr.get("street") or "").strip()
+    house = str(addr.get("house") or addr.get("building") or "")
+    buckets: Dict[str, List[Slot]] = {"emergency": [], "repair": [], "other": []}
+    for outage in outages:
+        kind = classify_cover(outage)
+        if not kind:
+            continue
+        if not matches_street(outage, street_id, street_name):
+            continue
+        if not matches_building(outage, house):
+            continue
+        for w in gpv_windows(outage):
+            if w[0] == ymd:
+                buckets[kind].append((w[1], w[2]))
+    return (
+        merge_slots(buckets["emergency"]),
+        merge_slots(buckets["repair"]),
+        merge_slots(buckets["other"]),
+    )
+
+
+def buildings_label(outages: Sequence[dict], addr: dict, windows: Sequence[Window]) -> str:
+    """Номери будинків із записів ГПВ, які потрапили в сповіщення."""
+    want = set(windows)
+    street_id = addr.get("street_id") or addr.get("streetId")
+    street_name = (addr.get("street_name") or addr.get("street") or "").strip()
+    house = str(addr.get("house") or addr.get("building") or "")
+    seen: Set[str] = set()
+    names: List[str] = []
+    for outage in outages:
+        if not is_gpv_record(outage):
+            continue
+        if not matches_street(outage, street_id, street_name):
+            continue
+        if not matches_building(outage, house):
+            continue
+        if not any(w in want for w in gpv_windows(outage)):
+            continue
+        raw = (outage.get("buildingNames") or "").replace(";", ",")
+        for token in raw.split(","):
+            token = token.strip()
+            if not token:
+                continue
+            key = token.lower().replace(" ", "")
+            if key in seen:
+                continue
+            seen.add(key)
+            names.append(token)
+    if names:
+        return ", ".join(names)
+    return house.strip()
+
+
 def get_user_addresses(user: dict) -> list:
     if user.get("addresses"):
         return user["addresses"]
@@ -558,15 +650,38 @@ def dedup_key(kind: str, addr: dict, window: Window) -> str:
 
 
 class Decision:
-    __slots__ = ("kind", "addr", "ymd", "windows", "slots", "queue")
+    __slots__ = (
+        "kind", "addr", "ymd", "windows", "slots", "queue",
+        "emergency", "repair", "other", "buildings", "gpv_all",
+    )
 
-    def __init__(self, kind: str, addr: dict, ymd: str, windows: List[Window], slots: List[Slot], queue: str):
+    def __init__(
+        self,
+        kind: str,
+        addr: dict,
+        ymd: str,
+        windows: List[Window],
+        slots: List[Slot],
+        queue: str,
+        emergency: Optional[List[Slot]] = None,
+        repair: Optional[List[Slot]] = None,
+        other: Optional[List[Slot]] = None,
+        buildings: str = "",
+        gpv_all: Optional[List[Window]] = None,
+    ):
         self.kind = kind
         self.addr = addr
         self.ymd = ymd
         self.windows = windows
         self.slots = slots
         self.queue = queue
+        self.emergency = list(emergency or [])
+        self.repair = list(repair or [])
+        self.other = list(other or [])
+        self.buildings = buildings
+        # Усі ГПВ адреси за день (і збіжні з чергою). Шапка пуша.
+        # windows лишаються лише розбіжністю — з них «Стрибки».
+        self.gpv_all = list(gpv_all if gpv_all is not None else windows)
 
 
 def decide_address(
@@ -623,8 +738,17 @@ def decide_address(
             continue
 
         if no_gpv:
-            stats["appeared_windows"] += len(day_windows)
-            alerts.append(Decision("appeared", addr, ymd, day_windows, [], ""))
+            em, rp, ot = collect_cover_slots(outages, addr, ymd)
+            cover = merge_slots(em + rp + ot)
+            bad = [w for w in day_windows if not window_inside(w[1], w[2], cover)]
+            stats["match_windows"] += len(day_windows) - len(bad)
+            if bad:
+                stats["appeared_windows"] += len(bad)
+                alerts.append(Decision(
+                    "appeared", addr, ymd, bad, [], "",
+                    em, rp, ot, buildings_label(outages, addr, bad),
+                    day_windows,
+                ))
             continue
         if not label:
             stats["skip_no_queue"] += len(day_windows)
@@ -636,32 +760,119 @@ def decide_address(
         if idx < 0:
             stats["skip_no_sched"] += len(day_windows)
             continue
-        bad = [w for w in day_windows if not window_inside(w[1], w[2], slots)]
+        em, rp, ot = collect_cover_slots(outages, addr, ymd)
+        cover = merge_slots(list(slots) + em + rp + ot)
+        bad = [w for w in day_windows if not window_inside(w[1], w[2], cover)]
         good = len(day_windows) - len(bad)
         stats["match_windows"] += good
         if bad:
             stats["mismatch_windows"] += len(bad)
-            alerts.append(Decision("mismatch", addr, ymd, bad, slots, label))
+            alerts.append(Decision(
+                "mismatch", addr, ymd, bad, slots, label,
+                em, rp, ot, buildings_label(outages, addr, bad),
+                day_windows,
+            ))
     return alerts, stats
 
 
+def _fmt_duration(slots: Sequence[Slot]) -> str:
+    total = 0
+    for fr, to in merge_slots(slots):
+        pair = _as_minutes(fr, to)
+        if pair:
+            total += pair[1] - pair[0]
+    if total <= 0:
+        return "0хв"
+    hours, mins = divmod(total, 60)
+    if hours and mins:
+        return f"{hours} год {mins}хв"
+    if hours:
+        return f"{hours} год"
+    return f"{mins}хв"
+
+
+def _fmt_ddmm(ymd: str) -> str:
+    try:
+        return datetime.strptime(ymd[:10], "%Y-%m-%d").strftime("%d.%m")
+    except ValueError:
+        return ymd
+
+
 def format_decision(d: Decision) -> str:
-    lines = [f"📍 {h(addr_line(d.addr))}"]
-    if d.kind == "mismatch" and d.queue:
-        lines.append(f"🔢 Черга {h(d.queue)}")
-    lines.append(f"📅 {h(_fmt_ddmmyyyy(d.ymd))}")
-    hours = _fmt_ranges([(w[1], w[2]) for w in d.windows])
-    if d.kind == "appeared":
-        lines.append(f"⏰ ГПВ: <b>{h(hours)}</b>")
-        lines.append("ℹ️ За цією адресою відключень за графіком не мало бути (лише аварійні).")
+    """Раптові / стрибки + зведений графік (погодинні, аварії, ремонти, ГПВ)."""
+    # Шапка — усі ГПВ адреси за день з API, навіть якщо частина вже в черзі.
+    shown = d.gpv_all or d.windows
+    hours = _fmt_ranges([(w[1], w[2]) for w in shown])
+    note = [
+        "📌 Через ворожі атаки діють мережеві обмеження: "
+        "окрім погодин. графіків, можливі раптові відключення та стрибки "
+        "напруги. Вимкніть чутливу техніку з розеток, щоб захистити її!",
+    ]
+    if d.buildings:
+        note.append(f"🔔 для будинків: {h(d.buildings)}")
+    head = "\n".join([
+        f"📍 {h(addr_line(d.addr))}",
+        f"📅 Прогнозований період: <b>{h(hours)}</b> ({h(_fmt_ddmm(d.ymd))})",
+        "<blockquote expandable>" + "\n".join(note) + "</blockquote>",
+    ])
+
+    spike = [(w[1], w[2]) for w in d.windows]
+    # Як у ztoe_outages_monitor: погодинні з’їдають нижчі категорії,
+    # у деталях лишається лише неперекритий хвіст. Сума годин сходиться.
+    hourly = list(d.slots)
+    emerg = subtract_slots(d.emergency, hourly)
+    repair = subtract_slots(d.repair, list(hourly) + emerg)
+    other = subtract_slots(d.other, list(hourly) + emerg + repair)
+    spikes = subtract_slots(spike, list(hourly) + emerg + repair + other)
+    combined = merge_slots(list(hourly) + emerg + repair + other + spikes)
+
+    def _line(prefix: str, slots: Sequence[Slot]) -> str:
+        return (
+            f"{prefix}: <u>{h(_fmt_ranges(slots))}</u> "
+            f"({h(_fmt_duration(slots))})"
+        )
+
+    ranges_u = f"<u>{h(_fmt_ranges(combined))}</u>"
+    dur = h(_fmt_duration(combined))
+    if hourly:
+        summary = f"<b>🪫 Світла не буде ({dur}):</b> {ranges_u}"
     else:
-        lines.append(f"⏰ ЖОЕ: <b>{h(hours)}</b>")
-        slot_txt = _fmt_ranges(d.slots)
-        if slot_txt:
-            lines.append(f"🪫 Графік черги: {h(slot_txt)}")
-        else:
-            lines.append("🪫 Графік черги: відключень на цей день немає")
-    return "\n".join(lines)
+        tags = []
+        if emerg:
+            tags.append("⚠️Аварія")
+        if repair:
+            tags.append("🛠Ремонт")
+        if other:
+            tags.append("⚪Інше")
+        if spikes:
+            tags.append("🔌Стрибки")
+        tag_s = f" ({tags[0]})" if len(tags) == 1 else (f" ({', '.join(tags)})" if tags else "")
+        summary = f"{ranges_u} ({dur}){tag_s}"
+
+    quote = [summary, "⬇️⬇️⬇️", "Деталі:"]
+    if hourly:
+        quote.append(_line("⏰ Погодинні", hourly))
+    if emerg:
+        quote.append(_line("⚠️ Аварійні", emerg))
+    if repair:
+        quote.append(_line("🛠 Ремонтні", repair))
+    if other:
+        quote.append(_line("⚪ Інші", other))
+    if spikes:
+        full = _line("🔌 Стрибки напруги", spike)
+        # Повне вікно ГПВ і окремо хвіст, якого немає в черзі / аваріях / ремонтах.
+        if _fmt_ranges(spikes) != _fmt_ranges(spike):
+            full += (
+                f",❗з яких {h(_fmt_duration(spikes))} "
+                f"({h(_fmt_ranges(spikes))}) поза графіками і ремонтами"
+            )
+        quote.append(full)
+    sched = "\n".join([
+        f"<b>ОНОВЛЕНИЙ ГРАФІК ВІДКЛЮЧЕНЬ на {h(_fmt_ddmmyyyy(d.ymd))}</b>",
+        "",
+        *quote,
+    ])
+    return head + "\n\n" + "<blockquote expandable>" + sched + "</blockquote>"
 
 
 def pack_messages(blocks: Sequence[str], header: str, limit: int = TG_TEXT_LIMIT) -> List[str]:
@@ -687,17 +898,11 @@ def pack_messages(blocks: Sequence[str], header: str, limit: int = TG_TEXT_LIMIT
 
 
 def build_user_messages(decisions: Sequence[Decision]) -> List[Tuple[List[str], List[Decision]]]:
-    """(тексти, decisions у пакеті). Дедуп пишемо лише якщо пішли всі частини пакета."""
-    grouped: List[Tuple[List[str], List[Decision]]] = []
-    for kind, header in (
-        ("mismatch", "⚠️ <b>ГПВ не збігається з графіком черги по твоїх адресах:</b>"),
-        ("appeared", "⚠️ <b>По адресах без графіка з’явилось погодинне відключення:</b>"),
-    ):
-        items = [d for d in decisions if d.kind == kind]
-        if not items:
-            continue
-        grouped.append((pack_messages([format_decision(d) for d in items], header), items))
-    return grouped
+    """(тексти, decisions у пакеті). Дедуп пишеться лише якщо пішли всі частини пакета."""
+    if not decisions:
+        return []
+    header = "⚠️ <b>Раптові відключення та можливі стрибки напруги по твоїх адресах:</b>"
+    return [(pack_messages([format_decision(d) for d in decisions], header), list(decisions))]
 
 
 # ----- HTTP / mongo -----
@@ -747,8 +952,61 @@ def _fresh_decisions(decisions: Sequence[Decision], already: Set[str]) -> List[D
         windows = [w for w in d.windows if dedup_key(d.kind, d.addr, w) not in already]
         if not windows:
             continue
-        fresh.append(Decision(d.kind, d.addr, d.ymd, windows, d.slots, d.queue))
+        fresh.append(Decision(
+            d.kind, d.addr, d.ymd, windows, d.slots, d.queue,
+            d.emergency, d.repair, d.other, d.buildings, d.gpv_all,
+        ))
     return fresh
+
+
+def sync_gpv_windows(col, addr: dict, windows: Sequence[Window]) -> None:
+    """Пише вікна ГПВ адреси в gpv_windows, навіть якщо вони цілком у графіку.
+
+    Розсилки немає. /check читає колекцію і показує стрибки.
+    Вікон, яких у цьому прогоні вже немає, для адреси не лишаємо.
+    """
+    if col is None:
+        return
+    city = str(addr.get("city_id") or addr.get("cityId") or (addr.get("city_name") or "")).strip()
+    street = _norm_street(addr.get("street_name") or addr.get("street") or "")
+    num, suf = _parse_house(str(addr.get("house") or addr.get("building") or ""))
+    house = f"{num}{suf}"
+    if not city or not street or not house:
+        return
+    now = datetime.now(timezone.utc)
+    prefix = f"{city}|{street}|{house}|"
+    seen: List[str] = []
+    for ymd, fr, to in windows:
+        _id = f"{prefix}{ymd}|{fr}-{to}"
+        seen.append(_id)
+        try:
+            city_id = int(addr.get("city_id") or addr.get("cityId") or 0) or None
+        except (TypeError, ValueError):
+            city_id = None
+        try:
+            street_id = int(addr.get("street_id") or addr.get("streetId") or 0) or None
+        except (TypeError, ValueError):
+            street_id = None
+        col.update_one(
+            {"_id": _id},
+            {"$set": {
+                "city_id": city_id,
+                "city_name": (addr.get("city_name") or addr.get("city") or "").strip(),
+                "street_id": street_id,
+                "street_name": (addr.get("street_name") or addr.get("street") or "").strip(),
+                "street_norm": street,
+                "house": house,
+                "ymd": ymd,
+                "fr": fr,
+                "to": to,
+                "updated_at": now,
+            }},
+            upsert=True,
+        )
+    query: dict = {"_id": {"$regex": "^" + re.escape(prefix)}}
+    if seen:
+        query["_id"] = {"$regex": "^" + re.escape(prefix), "$nin": seen}
+    col.delete_many(query)
 
 
 def remember_notified(col, tid: int, decisions: Sequence[Decision]) -> None:
@@ -1147,6 +1405,7 @@ def main() -> int:
     db = client[db_name]
     users_col = db["users"]
     notified_col = db[GPV_COLLECTION]
+    windows_col = db[GPV_WINDOWS_COLLECTION]
 
     users = [u for u in users_col.find({"notify": True}) if user_wants_hourly(u)]
     groups: Dict[Tuple[str, int], List[Tuple[dict, dict]]] = {}
@@ -1246,7 +1505,8 @@ def main() -> int:
                 if marker in seen_addr:
                     continue
                 seen_addr.add(marker)
-                alerts, part = decide_address(db, addr, gpv, sched_cache=sched_cache)
+                sync_gpv_windows(windows_col, addr, collect_addr_windows(outages, addr))
+                alerts, part = decide_address(db, addr, outages, sched_cache=sched_cache)
                 _sum_stats(stats, part)
                 _sum_stats(loc_stats, part)
                 for dec in alerts:
@@ -1607,7 +1867,86 @@ def _self_check() -> None:
     )
     assert len(alerts) == 1 and alerts[0].kind == "appeared"
     assert "13:00-16:00" in format_decision(alerts[0])
+    assert "Стрибки напруги" in format_decision(alerts[0])
+    assert "Раптові" not in format_decision(alerts[0])  # заголовок клеїться в build_user_messages
     assert st["appeared_windows"] == 1
+
+    # ГПВ цілком усередині аварії — тиша, навіть якщо черги немає
+    accident = {
+        "switchSubReason": 1,
+        "street": {"id": 5, "name": "СЕРГІЯ КЕМСЬКОГО"},
+        "buildingNames": "1, 033, 15",
+        "dateEvent": "2026-11-26T12:00:00+00:00",
+        "datePlanIn": "2026-11-26T17:00:00+00:00",
+    }
+    alerts, st = decide_address(
+        None, quiet, [gpv, accident], today=datetime(2026, 11, 26, 9, 0),
+    )
+    assert alerts == [] and st["match_windows"] == 1, (alerts, st)
+
+    # ГПВ стирчить за графік черги і не перекрите аварією → сповіщення,
+    # у зведеному графіку кінець зсунутий до кінця ГПВ
+    slot_until_16 = {
+        "date": "2026-11-26",
+        "dates_in_source": ["2026-11-26"],
+        "slots": [{"from": "13:00", "to": "16:00"}],
+    }
+    stick = dict(gpv)
+    stick["datePlanIn"] = "2026-11-26T16:10:00+00:00"
+    stick["buildingNames"] = "33, 51, 11, 16"
+    alerts, st = decide_address(
+        None, addr, [stick],
+        sched_cache={"3.1": slot_until_16},
+        today=datetime(2026, 11, 26, 9, 0),
+    )
+    assert len(alerts) == 1 and alerts[0].kind == "mismatch", alerts
+    text = format_decision(alerts[0])
+    assert "Стрибки напруги" in text
+    assert "ОНОВЛЕНИЙ ГРАФІК" in text
+    assert "13:00-16:10" in text
+    assert "для будинків: 33, 51, 11, 16" in text
+    assert "<blockquote expandable>📌 Через ворожі атаки" in text
+    assert text.index("для будинків") < text.index("</blockquote>")
+    assert "3 год 10хв" in text
+    packed = build_user_messages(alerts)
+    assert packed and "Раптові відключення" in packed[0][0][0]
+
+    # шапка: усі ГПВ дня, не лише хвіст. «Стрибки» лишають розбіжність.
+    covered_morning = dict(gpv)
+    covered_morning["dateEvent"] = "2026-11-26T08:00:00+00:00"
+    covered_morning["datePlanIn"] = "2026-11-26T12:00:00+00:00"
+    both_sched = {
+        "date": "2026-11-26",
+        "dates_in_source": ["2026-11-26"],
+        "slots": [
+            {"from": "08:00", "to": "12:00"},
+            {"from": "13:00", "to": "16:00"},
+        ],
+    }
+    alerts, _st = decide_address(
+        None, addr, [covered_morning, stick],
+        sched_cache={"3.1": both_sched},
+        today=datetime(2026, 11, 26, 9, 0),
+    )
+    assert len(alerts) == 1
+    assert alerts[0].windows == [("2026-11-26", "13:00", "16:10")]
+    text = format_decision(alerts[0])
+    head, _, body = text.partition("</blockquote>")
+    assert "08:00-12:00" in head and "13:00-16:10" in head
+    spike_line = next(line for line in body.splitlines() if "Стрибки напруги" in line)
+    assert "08:00-12:00" not in spike_line
+    assert "13:00-16:10" in spike_line
+
+    # та сама стирчалка, але аварія закриває хвіст 16:00–16:10 → тиша
+    tail = dict(accident)
+    tail["dateEvent"] = "2026-11-26T16:00:00+00:00"
+    tail["datePlanIn"] = "2026-11-26T18:00:00+00:00"
+    alerts, st = decide_address(
+        None, addr, [stick, tail],
+        sched_cache={"3.1": slot_until_16},
+        today=datetime(2026, 11, 26, 9, 0),
+    )
+    assert alerts == [] and st["match_windows"] == 1, (alerts, st)
 
     # післязавтра для no_gpv теж поза горизонтом (default 1)
     far = dict(gpv)
