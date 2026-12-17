@@ -1204,7 +1204,7 @@
       "queue_key": "2.2",
       "date": "17.12.2026",
       "span": "02:30-03:00",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 2,
@@ -1212,7 +1212,7 @@
       "queue_key": "2.2",
       "date": "17.12.2026",
       "span": "03:00-03:30",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 2,
