@@ -390,7 +390,7 @@
       "queue_key": "1.1",
       "date": "20.12.2026",
       "span": "00:00-00:30",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 1,
@@ -398,7 +398,7 @@
       "queue_key": "1.1",
       "date": "20.12.2026",
       "span": "00:30-01:00",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 1,
@@ -406,7 +406,7 @@
       "queue_key": "1.1",
       "date": "20.12.2026",
       "span": "01:00-01:30",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 1,
@@ -414,7 +414,7 @@
       "queue_key": "1.1",
       "date": "20.12.2026",
       "span": "01:30-02:00",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 1,
@@ -422,7 +422,7 @@
       "queue_key": "1.1",
       "date": "20.12.2026",
       "span": "02:00-02:30",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 1,
@@ -430,7 +430,7 @@
       "queue_key": "1.1",
       "date": "20.12.2026",
       "span": "02:30-03:00",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 1,
@@ -8908,7 +8908,7 @@
       "queue_key": "6.2",
       "date": "20.12.2026",
       "span": "03:00-03:30",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 6,
@@ -8916,7 +8916,7 @@
       "queue_key": "6.2",
       "date": "20.12.2026",
       "span": "03:30-04:00",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 6,
@@ -8924,7 +8924,7 @@
       "queue_key": "6.2",
       "date": "20.12.2026",
       "span": "04:00-04:30",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 6,
@@ -8932,7 +8932,7 @@
       "queue_key": "6.2",
       "date": "20.12.2026",
       "span": "04:30-05:00",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 6,
@@ -8940,7 +8940,7 @@
       "queue_key": "6.2",
       "date": "20.12.2026",
       "span": "05:00-05:30",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 6,
@@ -8948,7 +8948,7 @@
       "queue_key": "6.2",
       "date": "20.12.2026",
       "span": "05:30-06:00",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 6,
