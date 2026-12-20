@@ -980,12 +980,20 @@ def build_oblast_status(
         oblast_queue_index=oblast_queue_index,
     )
     gpv_slice = _aggregate_slice(
-        active_api_gpv,
+        [],
         salt,
         totals_cfg,
         per_city_streets,
         city_votes,
         active_queues=active_queues,
+        oblast_queue_index=oblast_queue_index,
+    )
+    surges_slice = _aggregate_slice(
+        active_api_gpv,
+        salt,
+        totals_cfg,
+        per_city_streets,
+        city_votes,
         oblast_queue_index=oblast_queue_index,
     )
 
@@ -998,13 +1006,15 @@ def build_oblast_status(
     )
     planned_slots: List[Dict[str, Any]] = []
     for win in planned_windows:
+        docs = win["docs"]
+        q_set = win.get("queues") or set()
         sl = _aggregate_slice(
-            win["docs"],
+            docs,
             salt,
             totals_cfg,
             per_city_streets,
             city_votes,
-            active_queues=win.get("queues") or set(),
+            active_queues=q_set,
             oblast_queue_index=oblast_queue_index,
         )
         if not sl.get("os") and not sl.get("d"):
@@ -1023,6 +1033,33 @@ def build_oblast_status(
             slot["r"] = sl["r"]
         if sl.get("d"):
             slot["d"] = sl["d"]
+
+        docs_a = [doc for doc in docs if is_real_accident(doc)]
+        docs_r = [doc for doc in docs if is_repair(doc)]
+        docs_v = [doc for doc in docs if _is_gpv(doc)]
+        kind_slices: Dict[str, Any] = {}
+        for k_code, k_docs, k_queues in (
+            ("a", docs_a, set()),
+            ("r", docs_r, set()),
+            ("g", [], q_set),
+            ("v", docs_v, set()),
+        ):
+            if not k_docs and not k_queues:
+                continue
+            k_sl = _aggregate_slice(
+                k_docs,
+                salt,
+                totals_cfg,
+                per_city_streets,
+                city_votes,
+                active_queues=k_queues,
+                oblast_queue_index=oblast_queue_index,
+            )
+            if k_sl.get("os") or k_sl.get("d"):
+                kind_slices[k_code] = k_sl
+        if kind_slices:
+            slot["k"] = kind_slices
+
         planned_slots.append(slot)
 
     result: Dict[str, Any] = {
@@ -1032,6 +1069,7 @@ def build_oblast_status(
         "a": acc_slice,
         "r": rep_slice,
         "g": gpv_slice,
+        "v": surges_slice,
     }
     if planned_slots:
         result["pl"] = planned_slots

@@ -30,8 +30,8 @@ def _parse_ts(value: str) -> datetime | None:
     return dt
 
 
-_OPTIONAL_DICT_KEYS = ("d", "bd", "sa", "sr", "sg", "o")
-_OPTIONAL_LIST_KEYS = ("ba", "br", "bg", "pl")
+_OPTIONAL_DICT_KEYS = ("d", "bd", "sa", "sr", "sg", "sv", "o", "rm")
+_OPTIONAL_LIST_KEYS = ("ba", "br", "bg", "bv", "pl")
 
 
 def decide_publish(previous: dict | None, fresh: dict, now: datetime) -> str:

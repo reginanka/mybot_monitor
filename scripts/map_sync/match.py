@@ -61,13 +61,15 @@ def _kind_code(raw_kind: object) -> str | None:
         return "a"
     if text in ("r", "repair", "planned") or "рем" in text or "план" in text:
         return "r"
+    if text in ("v", "surge", "surges") or "стриб" in text or "напруг" in text:
+        return "v"
     if text in ("g", "gpv") or "гпв" in text or "погод" in text:
         return "g"
     return None
 
 
 def _combine_kind_codes(codes: set[str]) -> str | None:
-    code = "".join(ch for ch in ("a", "r", "g") if ch in codes)
+    code = "".join(ch for ch in ("a", "r", "g", "v") if ch in codes)
     return code or None
 
 
@@ -115,6 +117,7 @@ def match_rows(
     api_numbers_a: dict[str, set[str]] = defaultdict(set)
     api_numbers_r: dict[str, set[str]] = defaultdict(set)
     api_numbers_g: dict[str, set[str]] = defaultdict(set)
+    api_numbers_v: dict[str, set[str]] = defaultdict(set)
     street_kinds: dict[str, set[str]] = defaultdict(set)
     street_periods: dict[str, list[str]] = defaultdict(list)
     building_kinds: dict[str, set[str]] = defaultdict(set)
@@ -125,6 +128,7 @@ def match_rows(
     off_buildings_a: set[str] = set()
     off_buildings_r: set[str] = set()
     off_buildings_g: set[str] = set()
+    off_buildings_v: set[str] = set()
     missing: list[str] = []
     special: list[str] = []
     new_spellings: list[str] = []
@@ -189,6 +193,8 @@ def match_rows(
                 api_numbers_r[osm_key].add(number)
             elif row_kind == "g":
                 api_numbers_g[osm_key].add(number)
+            elif row_kind == "v":
+                api_numbers_v[osm_key].add(number)
             found = False
             for candidate in house_match_candidates(number):
                 hits = (match_index.get(osm_key) or {}).get(candidate) or []
@@ -200,6 +206,8 @@ def match_rows(
                         off_buildings_r.update(hits)
                     elif row_kind == "g":
                         off_buildings_g.update(hits)
+                    elif row_kind == "v":
+                        off_buildings_v.update(hits)
                     for b_hash in hits:
                         building_street_hash.setdefault(b_hash, street_h)
                         if row_kind:
@@ -228,6 +236,7 @@ def match_rows(
     street_pct_a = _compute_street_pct(api_numbers_a)
     street_pct_r = _compute_street_pct(api_numbers_r)
     street_pct_g = _compute_street_pct(api_numbers_g)
+    street_pct_v = _compute_street_pct(api_numbers_v)
 
     street_details: dict[str, dict[str, str]] = {}
     street_hash_map: dict[str, str] = {}
@@ -272,12 +281,19 @@ def match_rows(
             street_hash_map.get(key) or opaque_hash(salt, key): pct
             for key, pct in sorted(street_pct_g.items())
         }
+    if street_pct_v:
+        public["sv"] = {
+            street_hash_map.get(key) or opaque_hash(salt, key): pct
+            for key, pct in sorted(street_pct_v.items())
+        }
     if off_buildings_a:
         public["ba"] = sorted(off_buildings_a)
     if off_buildings_r:
         public["br"] = sorted(off_buildings_r)
     if off_buildings_g:
         public["bg"] = sorted(off_buildings_g)
+    if off_buildings_v:
+        public["bv"] = sorted(off_buildings_v)
     return {
         "status": public,
         "streets": street_pct,
