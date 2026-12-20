@@ -52,6 +52,7 @@ from oblast import (  # noqa: E402
     norm_oblast_key,
     strip_settlement_prefix,
 )
+from normalize import street_key  # noqa: E402
 from push import publish_status  # noqa: E402
 
 try:
@@ -389,7 +390,7 @@ def collect_api_gpv_rows(accidents: List[dict], now: datetime) -> List[dict]:
         seen.add(key)
         rows.append(
             {
-                "kind": "ГПВ",
+                "kind": "v",
                 "street": street,
                 "buildings": buildings,
                 "period": period,
@@ -877,7 +878,7 @@ def collect_active_windows(
         from_iso = start_wall.isoformat(timespec="seconds")
         to_iso = end_wall.isoformat(timespec="seconds")
         period = _doc_format_period(doc)
-        kind = "ГПВ" if _doc_is_gpv(doc) else "Аварія"
+        kind = "v" if _doc_is_gpv(doc) else "Аварія"
         dedup_key = (from_iso, to_iso, period, street.casefold(), buildings)
         if dedup_key in seen:
             continue
@@ -938,15 +939,18 @@ def collect_30min_aggregated_planned_slots(
         s_dict = st_status.get("s", {})
         b_list = st_status.get("b", [])
         if s_dict or b_list:
-            result_slots.append(
-                {
-                    "from": from_iso,
-                    "to": to_iso,
-                    "p": period,
-                    "s": s_dict,
-                    "b": b_list,
-                }
-            )
+            slot: dict = {
+                "from": from_iso,
+                "to": to_iso,
+                "p": period,
+                "s": s_dict,
+                "b": b_list,
+            }
+            for extra_key in ("sa", "sr", "sg", "sv", "ba", "br", "bg", "bv"):
+                extra_val = st_status.get(extra_key)
+                if extra_val:
+                    slot[extra_key] = extra_val
+            result_slots.append(slot)
     return result_slots
 
 
@@ -965,7 +969,7 @@ def _compute_city_off_pct(streets_pct: dict, total_streets: int) -> float:
 
 
 def _filter_city_streets_by_kind(fresh_status: dict, target: str) -> dict[str, float]:
-    explicit_key = {"a": "sa", "r": "sr", "g": "sg"}[target]
+    explicit_key = {"a": "sa", "r": "sr", "g": "sg", "v": "sv"}[target]
     explicit = fresh_status.get(explicit_key)
     if isinstance(explicit, dict):
         return explicit
@@ -1012,7 +1016,7 @@ def _sync_city_pct_in_oblast(
         oblast_status.get("all"),
         _compute_city_off_pct(fresh_status.get("s") or {}, total_city_streets),
     )
-    for kind_code in ("a", "r", "g"):
+    for kind_code in ("a", "r", "g", "v"):
         _apply_to_slice(
             oblast_status.get(kind_code),
             _compute_city_off_pct(
@@ -1032,8 +1036,13 @@ def _sync_city_pct_in_oblast(
             if cf is None:
                 continue
             ct = _parse_dt(win.get("to"))
-            parsed_city_pl.append((cf, ct, win.get("s") or {}))
+            per_kind = {
+                kc: (win.get(f"s{kc}") or {})
+                for kc in ("a", "r", "g", "v")
+            }
+            parsed_city_pl.append((cf, ct, win.get("s") or {}, per_kind))
 
+        total_oblast_streets = int(oblast_status.get("ts") or 0)
         for o_slot in oblast_pl:
             if not isinstance(o_slot, dict):
                 continue
@@ -1044,7 +1053,10 @@ def _sync_city_pct_in_oblast(
             probe = sf + (st - sf) / 2 if (st is not None and st > sf) else sf
 
             merged_s: dict[str, float] = {}
-            for cf, ct, s_map in parsed_city_pl:
+            merged_by_kind: dict[str, dict[str, float]] = {
+                kc: {} for kc in ("a", "r", "g", "v")
+            }
+            for cf, ct, s_map, per_kind in parsed_city_pl:
                 if probe < cf:
                     continue
                 if ct is not None:
@@ -1058,8 +1070,174 @@ def _sync_city_pct_in_oblast(
                         continue
                     if val > merged_s.get(sh, 0.0):
                         merged_s[sh] = val
+                for kc in ("a", "r", "g", "v"):
+                    k_dest = merged_by_kind[kc]
+                    for sh, raw_pct in (per_kind.get(kc) or {}).items():
+                        try:
+                            val = max(0.0, min(100.0, float(raw_pct)))
+                        except (TypeError, ValueError):
+                            continue
+                        if val > k_dest.get(sh, 0.0):
+                            k_dest[sh] = val
 
             _apply_to_slice(o_slot, _compute_city_off_pct(merged_s, total_city_streets))
+            k_container = o_slot.get("k")
+            for kc in ("a", "r", "g", "v"):
+                city_kc_pct = _compute_city_off_pct(merged_by_kind[kc], total_city_streets)
+                if isinstance(k_container, dict) and kc in k_container:
+                    _apply_to_slice(k_container[kc], city_kc_pct)
+                elif city_kc_pct > 0:
+                    if not isinstance(k_container, dict):
+                        k_container = {}
+                        o_slot["k"] = k_container
+                    os_city = len(merged_by_kind[kc])
+                    pct_oblast = (
+                        min(100.0, round(100.0 * os_city / total_oblast_streets, 1))
+                        if total_oblast_streets > 0
+                        else 0.0
+                    )
+                    k_container[kc] = {
+                        "pct": pct_oblast,
+                        "os": os_city,
+                        "oc": 1,
+                        "d": {h_city: city_kc_pct},
+                    }
+
+
+def _norm_rem_sid(raw_city: str) -> str:
+    return strip_settlement_prefix(norm_oblast_key(raw_city))
+
+
+def build_rem_streets_status(
+    accidents: List[dict],
+    planeds: List[dict],
+    rem_street_map: dict,
+    salt: str,
+    now: datetime,
+    current_schedules: dict | None = None,
+    rem_queue_index: dict | None = None,
+    city_name: str = "",
+) -> dict | None:
+    """Формує status.json['rm'] з хешами rm|{sid}|{key} для сіл Коростенського РЕМ."""
+    by_sid: dict[str, dict[str, str]] = defaultdict(dict)
+    for sk in rem_street_map:
+        if "|" not in sk:
+            continue
+        sid, key = sk.split("|", 1)
+        by_sid[sid][key] = sk
+    if not by_sid:
+        return None
+
+    target_city_sid = _norm_rem_sid(city_name) if city_name else ""
+
+    s_all: dict[str, float] = {}
+    s_a: dict[str, float] = {}
+    s_r: dict[str, float] = {}
+    s_g: dict[str, float] = {}
+    s_v: dict[str, float] = {}
+    details: dict[str, dict] = {}
+    kinds_by_h: dict[str, set[str]] = defaultdict(set)
+
+    def mark(h: str, kind_code: str, period: str, pct: float = 100.0) -> None:
+        s_all[h] = max(s_all.get(h, 0.0), pct)
+        if kind_code == "a":
+            s_a[h] = max(s_a.get(h, 0.0), pct)
+        elif kind_code == "r":
+            s_r[h] = max(s_r.get(h, 0.0), pct)
+        elif kind_code == "g":
+            s_g[h] = max(s_g.get(h, 0.0), pct)
+        elif kind_code == "v":
+            s_v[h] = max(s_v.get(h, 0.0), pct)
+        kinds_by_h[h].add(kind_code)
+        if h not in details or (period and not details[h].get("p")):
+            details[h] = {"p": period} if period else {}
+
+    def process(doc: dict, kind_code: str) -> None:
+        if not _doc_is_currently_active(doc, now):
+            return
+        city_obj = doc.get("city") or {}
+        raw_city = (city_obj.get("name") or "").strip() if isinstance(city_obj, dict) else ""
+        sid = _norm_rem_sid(raw_city)
+        if not sid or sid == target_city_sid or sid not in by_sid:
+            return
+        st_obj = doc.get("street") or {}
+        st_name = (
+            (st_obj.get("name") or "").strip() if isinstance(st_obj, dict) else ""
+        ) or (doc.get("streetName") or doc.get("street_name") or "").strip()
+        sk = street_key(st_name)
+        if not sk or sk not in by_sid[sid]:
+            return
+        h = opaque_hash(salt, f"rm|{sid}|{sk}")
+        mark(h, kind_code, _doc_format_period(doc), 100.0)
+
+    for doc in accidents:
+        if _doc_is_gpv(doc):
+            process(doc, "v")
+        elif _doc_is_accident(doc):
+            process(doc, "a")
+        elif _doc_is_repair(doc):
+            process(doc, "r")
+
+    for doc in planeds:
+        if _doc_is_repair(doc):
+            process(doc, "r")
+
+    # Активні зараз ГПВ із data/current.json (rem_queue_index з ключем "sid|key")
+    if isinstance(current_schedules, dict) and isinstance(rem_queue_index, dict) and rem_queue_index:
+        now_kyiv = now.astimezone(KYIV) if now.tzinfo else now.replace(tzinfo=KYIV)
+        today_ymd = now_kyiv.strftime("%Y-%m-%d")
+        today_ddmmyyyy = now_kyiv.strftime("%d.%m.%Y")
+        now_min = now_kyiv.hour * 60 + now_kyiv.minute
+
+        active_queues: dict[str, str] = {}
+        for q_key, records in current_schedules.items():
+            if not isinstance(records, list):
+                continue
+            spans: List[Tuple[int, int]] = []
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+                if str(rec.get("color") or "").strip().lower() != "red":
+                    continue
+                if _normalize_schedule_ymd(rec.get("date")) != today_ymd:
+                    continue
+                parsed = _parse_schedule_span(rec.get("span"))
+                if parsed is not None:
+                    spans.append(parsed)
+            if not spans:
+                continue
+            spans.sort()
+            merged: List[List[int]] = [[spans[0][0], spans[0][1]]]
+            for a, b in spans[1:]:
+                if a <= merged[-1][1]:
+                    merged[-1][1] = max(merged[-1][1], b)
+                else:
+                    merged.append([a, b])
+            for a, b in merged:
+                if a <= now_min < b:
+                    active_queues[str(q_key).strip()] = (
+                        f"{_fmt_minutes_hhmm(a)}–{_fmt_minutes_hhmm(b)} {today_ddmmyyyy}"
+                    )
+                    break
+
+        if active_queues:
+            for sk_full, q_raw in rem_queue_index.items():
+                if "|" not in sk_full:
+                    continue
+                q_parts = [p.strip() for p in str(q_raw).split(",")]
+                hit_period = next((active_queues[q] for q in q_parts if q in active_queues), None)
+                if not hit_period:
+                    continue
+                sid, key = sk_full.split("|", 1)
+                if sid in by_sid and key in by_sid[sid]:
+                    mark(opaque_hash(salt, f"rm|{sid}|{key}"), "g", hit_period, 100.0)
+
+    for h, ks in kinds_by_h.items():
+        details[h]["k"] = "".join(c for c in ("a", "r", "g", "v") if c in ks)
+
+    if not s_all:
+        return None
+    return {"s": s_all, "sa": s_a, "sr": s_r, "sg": s_g, "sv": s_v, "d": details}
 
 
 def main() -> int:
@@ -1183,6 +1361,33 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001
             status_line(f"ztoe_map_sync: oblast skipped {type(exc).__name__}")
 
+    rem_streets_count = 0
+    rem_map_path = data_dir / "rem_street_map.json"
+    if rem_map_path.is_file():
+        try:
+            rem_street_map = json.loads(rem_map_path.read_text(encoding="utf-8"))
+            rem_qi_path = data_dir / "rem_queue_index.json"
+            rem_qi = (
+                json.loads(rem_qi_path.read_text(encoding="utf-8"))
+                if rem_qi_path.is_file()
+                else {}
+            )
+            rem_status = build_rem_streets_status(
+                accidents,
+                planeds,
+                rem_street_map,
+                salt,
+                now,
+                current_schedules=current_schedules,
+                rem_queue_index=rem_qi,
+                city_name=(os.getenv("CITY_NAME") or "").strip(),
+            )
+            if rem_status:
+                fresh_status["rm"] = rem_status
+                rem_streets_count = len(rem_status.get("s") or {})
+        except Exception as exc:  # noqa: BLE001
+            status_line(f"ztoe_map_sync: rem skipped {type(exc).__name__}")
+
     private_out_path = (os.getenv("PRIVATE_OUT_PATH") or "").strip()
     if private_out_path:
         Path(private_out_path).write_text(
@@ -1232,6 +1437,7 @@ def main() -> int:
         f"streets={len(fresh_status['s'])} buildings={len(fresh_status['b'])} "
         f"planned_slots={len(planned_slots)} "
         f"oblast_cities={oblast_all_c} oblast_pl={oblast_pl_count} "
+        f"rem_streets={rem_streets_count} "
         f"missing={len(result['missing'])} special={len(result['special'])} "
         f"new_streets={len(result['new_street_spellings'])} action={action}"
     )
