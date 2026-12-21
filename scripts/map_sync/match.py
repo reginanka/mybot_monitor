@@ -118,6 +118,10 @@ def match_rows(
     api_numbers_r: dict[str, set[str]] = defaultdict(set)
     api_numbers_g: dict[str, set[str]] = defaultdict(set)
     api_numbers_v: dict[str, set[str]] = defaultdict(set)
+    whole_streets: set[str] = set()
+    whole_streets_a: set[str] = set()
+    whole_streets_r: set[str] = set()
+    whole_streets_v: set[str] = set()
     street_kinds: dict[str, set[str]] = defaultdict(set)
     street_periods: dict[str, list[str]] = defaultdict(list)
     building_kinds: dict[str, set[str]] = defaultdict(set)
@@ -166,10 +170,19 @@ def match_rows(
             seen_new.add(raw_street)
             new_spellings.append(raw_street)
 
+        b_clean = buildings_raw.strip().casefold()
+        is_whole_street_marker = (
+            not isinstance(raw_numbers, list)
+            and row_kind != "g"
+            and b_clean in ("", "0", "-", "—", "всі", "усі", "вся", "вся вулиця")
+        )
+
         if isinstance(raw_numbers, list):
             row_numbers = split_buildings_field(
                 ",".join(str(n) for n in raw_numbers if str(n).strip())
             )
+        elif is_whole_street_marker:
+            row_numbers = []
         else:
             if not skip_report:
                 for part in buildings_raw.replace(";", ",").split(","):
@@ -178,13 +191,40 @@ def match_rows(
                         special.append(part)
             row_numbers = split_buildings_field(buildings_raw)
 
-        if row_numbers:
+        if row_numbers or is_whole_street_marker:
             if row_kind:
                 street_kinds[osm_key].add(row_kind)
             if row_period:
                 street_periods[osm_key].append(row_period)
 
         street_h = opaque_hash(salt, osm_key)
+        if is_whole_street_marker:
+            whole_streets.add(osm_key)
+            if row_kind == "a":
+                whole_streets_a.add(osm_key)
+            elif row_kind == "r":
+                whole_streets_r.add(osm_key)
+            elif row_kind == "v":
+                whole_streets_v.add(osm_key)
+            street_buckets = match_index.get(osm_key) or {}
+            for hits in street_buckets.values():
+                if not hits:
+                    continue
+                off_buildings.update(hits)
+                if row_kind == "a":
+                    off_buildings_a.update(hits)
+                elif row_kind == "r":
+                    off_buildings_r.update(hits)
+                elif row_kind == "v":
+                    off_buildings_v.update(hits)
+                for b_hash in hits:
+                    building_street_hash.setdefault(b_hash, street_h)
+                    if row_kind:
+                        building_kinds[b_hash].add(row_kind)
+                    if row_period:
+                        building_periods[b_hash].append(row_period)
+            continue
+
         for number in row_numbers:
             api_numbers[osm_key].add(number)
             if row_kind == "a":
@@ -219,9 +259,17 @@ def match_rows(
             if not found and not skip_report:
                 missing.append(f"{osm_key}|{number}")
 
-    def _compute_street_pct(numbers_map: dict[str, set[str]]) -> dict[str, float]:
+    def _compute_street_pct(
+        numbers_map: dict[str, set[str]],
+        whole_set: set[str] | None = None,
+    ) -> dict[str, float]:
         out_pct: dict[str, float] = {}
-        for osm_key, numbers in numbers_map.items():
+        all_keys = set(numbers_map.keys()) | (whole_set or set())
+        for osm_key in all_keys:
+            if whole_set and osm_key in whole_set:
+                out_pct[osm_key] = 100.0
+                continue
+            numbers = numbers_map.get(osm_key) or set()
             total = street_totals.get(osm_key)
             if not total:
                 pct = 100.0 if numbers else 0.0
@@ -232,11 +280,11 @@ def match_rows(
                 out_pct[osm_key] = pct
         return out_pct
 
-    street_pct = _compute_street_pct(api_numbers)
-    street_pct_a = _compute_street_pct(api_numbers_a)
-    street_pct_r = _compute_street_pct(api_numbers_r)
+    street_pct = _compute_street_pct(api_numbers, whole_streets)
+    street_pct_a = _compute_street_pct(api_numbers_a, whole_streets_a)
+    street_pct_r = _compute_street_pct(api_numbers_r, whole_streets_r)
     street_pct_g = _compute_street_pct(api_numbers_g)
-    street_pct_v = _compute_street_pct(api_numbers_v)
+    street_pct_v = _compute_street_pct(api_numbers_v, whole_streets_v)
 
     street_details: dict[str, dict[str, str]] = {}
     street_hash_map: dict[str, str] = {}

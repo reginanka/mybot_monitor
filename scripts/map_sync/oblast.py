@@ -809,16 +809,20 @@ def collect_oblast_planned_windows(
     def take_active_doc(doc: dict) -> None:
         if not (is_real_accident(doc) or _is_gpv(doc)):
             return
-        if not is_currently_active(doc, now):
-            return
         start = _parse_dt(doc.get("dateEvent"))
         if start is None:
             return
         start_wall = _wall_kyiv(start).replace(second=0, microsecond=0)
         end = _parse_dt(doc.get("datePlanIn"))
         end_wall = _wall_kyiv(end).replace(second=0, microsecond=0) if end is not None else None
+        if not is_currently_active(doc, now):
+            if start_wall <= now_kyiv or start_wall.date() > max_date:
+                return
+            if end_wall is not None and end_wall <= now_kyiv:
+                return
         if end_wall is None or end_wall <= now_kyiv or end_wall.date() < today:
-            end_wall = datetime.combine(today, time(23, 59, 59), tzinfo=KYIV)
+            end_day = today if start_wall.date() < today else min(max_date, start_wall.date())
+            end_wall = datetime.combine(end_day, time(23, 59, 59), tzinfo=KYIV)
 
         s_clamped = max(horizon_start, start_wall)
         e_clamped = min(horizon_end, end_wall)
