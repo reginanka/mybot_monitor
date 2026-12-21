@@ -27,8 +27,8 @@
   (поки епізод триває — не дублюємо; якщо юзер увімкнув пізніше —
   отримає; коли рівень впав — стан чиститься)
 - Лог у TELEGRAM_LOG_CHANNEL_ID
-- Оновлення карти через GitHub Contents API (MAP_GITHUB_REPO / MAP_GITHUB_TOKEN / MAP_GITHUB_PATH)
-  завжди при кожному запуску
+- Стара мапа (outages.json): винесена в ztoe_legacy_map.py (1 рядок виклику в main)
+- Нова мапа (status.json): запускає ztoe_map_sync.py при кожному проході
 
 Рівні області (за кількістю н.п.):
   NORM <30 | WARN 30–150 | HIGH 150–400 | CRITICAL >400
@@ -39,14 +39,15 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import os
+import re
+import subprocess
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
-import re
+from pathlib import Path
 from typing import Any, Dict, List, Set, Tuple
 
 import httpx
@@ -1678,149 +1679,9 @@ def is_currently_active(doc: dict, now: datetime | None = None) -> bool:
     return _kyiv_wall(end).astimezone(timezone.utc) >= now_utc
 
 
-# Ремонти (режим «Ремонти» на мапі): активні зараз відключення, які НЕ є
-# аваріями (ГАВ/СГАВ) і НЕ є ГПВ — тобто планові/ремонтні.
-# Джерела: /pw_accidents (не-аварії) + /pw_accident_planeds.
-# Логіка аварій/алертів бота не змінена — planeds лише для блоку repairs на мапі.
-_REPAIRS: List[dict] = []
-# city id → кількість вулиць (кеш з /pw_streets; None — ще не завантажено)
+# Сирий знімок /pw_accidents і кеш вулиць /pw_streets (для ztoe_legacy_map.py)
+_RAW_ACCIDENTS: List[dict] = []
 _PER_CITY_STREETS: Dict[int, int] | None = None
-
-
-def is_repair(doc: dict) -> bool:
-    """Ремонтне/планове відключення: не ГПВ і не аварія (ГАВ/СГАВ)."""
-    koment = (doc.get("koment") or doc.get("comment") or "").upper()
-    if "ГПВ" in koment:
-        return False
-    type_name = (
-        doc.get("type_name")
-        or doc.get("typeName")
-        or doc.get("typeOffName")
-        or ""
-    )
-    if isinstance(type_name, str):
-        tn = type_name.lower()
-        if "погодин" in tn or "гпв" in tn:
-            return False
-    try:
-        sub = int(doc.get("switchSubReason") or 0)
-    except (TypeError, ValueError):
-        sub = 0
-    if sub == 2:
-        return False  # ГПВ
-    # planeds майже завжди typeOff=3 і без sub — це ремонт
-    src = (doc.get("_source") or doc.get("source") or "").lower()
-    if src in ("planeds", "pw_accident_planeds", "planned"):
-        return True
-    return not is_real_accident(doc)
-
-
-def _repair_dedup_key(doc: dict) -> str:
-    """Унікальність для мапи: місто + вулиця + день + інтервал."""
-    city = doc.get("city") or {}
-    street = doc.get("street") or {}
-    cid = city.get("id") if isinstance(city, dict) else ""
-    sid = street.get("id") if isinstance(street, dict) else ""
-    de = str(doc.get("dateEvent") or "")[:16]
-    dp = str(doc.get("datePlanIn") or "")[:16]
-    bld = str(doc.get("buildingNames") or "")[:80]
-    return f"{cid}|{sid}|{de}|{dp}|{bld}"
-
-
-def _collect_repairs(records: List[dict], now: datetime) -> None:
-    """Запам'ятовує активні ремонти (заміна, не append)."""
-    global _REPAIRS
-    try:
-        _REPAIRS = [x for x in records if is_repair(x) and is_currently_active(x, now)]
-        log_to_buffer(f"Ремонти з accidents (активні, не аварії/ГПВ): {len(_REPAIRS)}")
-    except Exception as e:
-        _REPAIRS = []
-        log_to_buffer(f"⚠️ Збір ремонтів не вдався: {e}")
-
-
-def _merge_repairs(extra: List[dict], now: datetime) -> None:
-    """Додає активні ремонти з planeds (або іншого джерела) без дублів."""
-    global _REPAIRS
-    try:
-        seen = {_repair_dedup_key(x) for x in _REPAIRS}
-        added = 0
-        for x in extra:
-            if not (is_repair(x) and is_currently_active(x, now)):
-                continue
-            k = _repair_dedup_key(x)
-            if k in seen:
-                continue
-            seen.add(k)
-            _REPAIRS.append(x)
-            added += 1
-        log_to_buffer(
-            f"Ремонти +planeds: +{added} (усього активних для мапи: {len(_REPAIRS)})"
-        )
-    except Exception as e:
-        log_to_buffer(f"⚠️ Merge planeds repairs не вдався: {e}")
-
-
-def fetch_all_planeds() -> List[dict]:
-    """
-    Усі записи /pw_accident_planeds (планові/ремонтні).
-    Лише для блоку repairs на мапі — бот/аварії їх не бачать.
-    """
-    if not API_BASE:
-        return []
-    headers = {
-        "Accept": "application/ld+json",
-        "User-Agent": "ztoe-accidents-summary/1.4-map-repairs",
-    }
-    items: List[dict] = []
-    with httpx.Client(timeout=60, headers=headers) as client:
-        # 1) спроба одним запитом
-        try:
-            r = client.get(
-                f"{API_BASE}/pw_accident_planeds",
-                params={"pagination": "false"},
-            )
-            r.raise_for_status()
-            data = r.json()
-            if isinstance(data, list):
-                items = data
-            else:
-                batch = list(data.get("hydra:member") or [])
-                view = data.get("hydra:view") or {}
-                # повна вибірка лише якщо немає наступної сторінки
-                if batch and not view.get("hydra:next"):
-                    items = batch
-                else:
-                    items = []  # різана відповідь → підемо сторінками
-        except Exception as e:
-            log_to_buffer(f"⚠️ planeds pagination=false failed: {e} — сторінки")
-            items = []
-
-        # 2) пагінація, якщо одним запитом не вийшло / відповідь урізана
-        if not items:
-            page = 1
-            while page <= 200:
-                r = client.get(
-                    f"{API_BASE}/pw_accident_planeds",
-                    params={"page": page, "itemsPerPage": 100},
-                )
-                r.raise_for_status()
-                data = r.json()
-                if isinstance(data, list):
-                    items.extend(data)
-                    break
-                batch = data.get("hydra:member") or []
-                items.extend(batch)
-                if not (data.get("hydra:view") or {}).get("hydra:next") or not batch:
-                    break
-                page += 1
-            log_to_buffer(f"API planeds: по сторінках → {len(items)} (сторінок: {page})")
-        else:
-            log_to_buffer(f"API planeds: {len(items)} записів (pagination=false)")
-
-    for p in items:
-        p["_source"] = "planeds"
-    return items
-
 
 def _note_city_rems(accidents: List[dict]) -> None:
     """city id → РЕМ з усіх записів API, включно з ГПВ. Картку міста не чіпаємо."""
@@ -1846,6 +1707,7 @@ def _note_city_rems(accidents: List[dict]) -> None:
 
 
 def fetch_all_accidents() -> List[dict]:
+    global _RAW_ACCIDENTS
 
     if not API_BASE:
         raise SystemExit("Немає ZTOE_API_BASE")
@@ -1868,7 +1730,7 @@ def fetch_all_accidents() -> List[dict]:
                 log_to_buffer(f"API: list → {len(data)} записів")
                 _note_city_rems(data)
                 now = datetime.now(timezone.utc)
-                _collect_repairs(data, now)
+                _RAW_ACCIDENTS = list(data)
                 filtered = [
                     x for x in data
                     if is_real_accident(x) and is_currently_active(x, now)
@@ -1883,7 +1745,7 @@ def fetch_all_accidents() -> List[dict]:
                 log_to_buffer(f"API: pagination=false → {len(batch)} записів")
                 _note_city_rems(batch)
                 now = datetime.now(timezone.utc)
-                _collect_repairs(batch, now)
+                _RAW_ACCIDENTS = list(batch)
                 filtered = [
                     x for x in batch
                     if is_real_accident(x) and is_currently_active(x, now)
@@ -1917,7 +1779,7 @@ def fetch_all_accidents() -> List[dict]:
     _note_city_rems(items)
     raw_n = len(items)
     now = datetime.now(timezone.utc)
-    _collect_repairs(items, now)
+    _RAW_ACCIDENTS = list(items)
     items = [
         a for a in items
         if is_real_accident(a) and is_currently_active(a, now)
@@ -2327,209 +2189,84 @@ def save_to_mongo(
         log_to_buffer(f"❌ Mongo write failed: {e}")
 
 
-# ── GitHub Pages map ─────────────────────────────────────────────────────────
-# Оновлює файл через GitHub Contents API.
-# Потрібні секрети: MAP_GITHUB_REPO, MAP_GITHUB_TOKEN, MAP_GITHUB_PATH.
-# Працює завжди (незалежно від рівня CRITICAL).
+# ── Зовнішні скрипти оновлення мап ──────────────────────────────────────────
+# 1) Стара мапа (outages.json) → ztoe_legacy_map.py
+# 2) Нова мапа (Коростень + область status.json) → ztoe_map_sync.py
 
 
-def build_map_payload(
+def run_legacy_map_update(
     stats: Dict[str, Any],
     city_street_totals: Dict[Tuple[str, str], int] | None = None,
-) -> Tuple[Dict[str, float], Dict[str, Any], List[Dict[str, Any]]]:
-    """
-    Готує дані для карти з поточного stats.
-    Повертає (outages_data, summary_data, raions_data).
-    """
-    outages_data: Dict[str, float] = {}
-    major = {n.lower() for n in CITY_PREFIX}
-    for rem_name, st in (stats.get("rem") or {}).items():
-        rem_key = _norm_rem_name(rem_name)
-        city_streets = st.get("city_streets") or {}
-        if not isinstance(city_streets, dict):
-            continue
-        for cname, cnt in city_streets.items():
-            cnt_i = int(cnt or 0)
-            if cnt_i <= 0:
-                continue
-            key = (cname or "").strip().lower()
-            if not key:
-                continue
-            own_pct: float | None = None
-            if city_street_totals:
-                total = city_street_totals.get((rem_key, (cname or "").strip()))
-                if total and int(total) > 0:
-                    own_pct = min(100.0, 100.0 * cnt_i / int(total))
-            if own_pct is None:
-                rem_total = rem_street_denominator(rem_name, int(st.get("streets") or 0))
-                if rem_total and rem_total > 0:
-                    own_pct = min(100.0, 100.0 * cnt_i / rem_total)
-            if own_pct is not None and (key in major or own_pct >= 5.0):
-                prev = outages_data.get(key)
-                if prev is None or own_pct > prev:
-                    outages_data[key] = round(own_pct, 1)
-
-    total_streets = int(stats.get("total_streets") or 0)
-    total_cities = int(stats.get("total_cities") or 0)
-    oblast_streets = _oblast_street_total() or 0
-    off_percent = (
-        round(min(100.0, 100.0 * total_streets / oblast_streets), 1)
-        if oblast_streets > 0
-        else 0.0
-    )
-    summary_data: Dict[str, Any] = {
-        "off_percent": off_percent,
-        "off_streets": total_streets,
-        "total_streets": oblast_streets or total_streets,
-        "off_settlements": total_cities,
-    }
-
-    raions_data: List[Dict[str, Any]] = []
-    for rem_name, st in (stats.get("rem") or {}).items():
-        streets = int(st.get("streets") or 0)
-        if streets <= 0:
-            continue
-        cities = int(st.get("cities") or 0)
-        short = _norm_rem_name(rem_name)
-        cov = st.get("coverage_pct")
-        if cov is None:
-            cov = st.get("streets_pct")
-        try:
-            off_pct = float(cov) if cov is not None else None
-        except (TypeError, ValueError):
-            off_pct = None
-        if off_pct is None:
-            off_pct = rem_streets_pct(rem_name, streets) or 0.0
-        cities_pct = st.get("cities_pct")
-        try:
-            cities_pct_f = float(cities_pct) if cities_pct is not None else None
-        except (TypeError, ValueError):
-            cities_pct_f = None
-        if cities_pct_f is None:
-            cities_pct_f = rem_cities_pct(rem_name, cities) or 0.0
-
-        raions_data.append(
-            {
-                "name": short,
-                "off_percent": round(min(float(off_pct), 100.0), 1),
-                "off_streets": streets,
-                "off_settlements": cities,
-                "off_settlements_percent": round(min(float(cities_pct_f), 100.0), 1),
-            }
-        )
-    raions_data.sort(
-        key=lambda r: (-float(r.get("off_percent") or 0), -int(r.get("off_streets") or 0))
-    )
-
-    return outages_data, summary_data, raions_data
-
-
-def build_repairs_block() -> Dict[str, Any] | None:
-    """
-    Блок `repairs` для outages.json (та сама структура, що й корінь):
-    updated_at, summary, raions, data. Якщо ремонтів немає — порожні
-    data/raions і summary з нулями. При помилці повертає None
-    (тоді блок просто не додається, аварійний режим не страждає).
-    """
-    try:
-        repairs = list(_REPAIRS)
-        totals: Dict[Tuple[str, str], int] = {}
-        if repairs:
-            if _PER_CITY_STREETS:
-                totals = city_street_totals_from(repairs, _PER_CITY_STREETS)
-            else:
-                totals = fetch_city_street_totals(repairs)
-        stats = aggregate(repairs, totals or None)
-        outages, summary, raions = build_map_payload(stats, totals or None)
-        log_to_buffer(
-            f"🛠 repairs для карти: records={stats['total_records']} "
-            f"streets={stats['total_streets']} cities={stats['total_cities']} "
-            f"н.п. у data={len(outages)} районів={len(raions)}"
-        )
-        return {
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-            "summary": summary,
-            "raions": raions,
-            "data": outages,
-        }
-    except Exception as e:
-        log_to_buffer(f"⚠️ Блок repairs не сформовано: {e}")
-        return None
-
-
-def push_outages_to_github(
-    outages_data: dict,
-    summary_data: dict | None = None,
-    raions_data: list | None = None,
-    repairs_data: dict | None = None,
 ) -> None:
-    """
-    Оновлює файл через GitHub Contents API.
-    Працює незалежно від рівня CRITICAL — синхронізує стан з мапою.
-    Потрібні секрети: MAP_GITHUB_REPO, MAP_GITHUB_TOKEN, MAP_GITHUB_PATH.
-    """
-    repo = (os.getenv("MAP_GITHUB_REPO") or "").strip()
-    token = (os.getenv("MAP_GITHUB_TOKEN") or "").strip()
-    path = (os.getenv("MAP_GITHUB_PATH") or "").strip()
-
-    if not repo or not token or not path:
-        log_to_buffer(
-            "⚠️ MAP_GITHUB_REPO / MAP_GITHUB_TOKEN / MAP_GITHUB_PATH "
-            "не налаштовані — оновлення карти пропущено"
-        )
-        return
-
-    payload: Dict[str, Any] = {
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-        "data": outages_data or {},
-    }
-    if summary_data:
-        payload["summary"] = summary_data
-    if raions_data:
-        payload["raions"] = raions_data
-    if repairs_data is not None:
-        payload["repairs"] = repairs_data
-
-    url = f"https://api.github.com/repos/{repo}/contents/{path}"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "ztoe-accidents-summary/1.3",
-    }
-
+    """Викликає ztoe_legacy_map.py (стара мапа outages.json + repairs)."""
+    root_dir = Path(__file__).resolve().parent
+    if str(root_dir) not in sys.path:
+        sys.path.insert(0, str(root_dir))
     try:
-        with httpx.Client(timeout=25, headers=headers) as client:
-            res = client.get(url)
-            sha = None
-            if res.status_code == 200:
-                try:
-                    sha = (res.json() or {}).get("sha")
-                except Exception:
-                    sha = None
+        from ztoe_legacy_map import sync_legacy_map
 
-            json_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-            encoded_content = base64.b64encode(json_bytes).decode("ascii")
-
-            body: Dict[str, Any] = {
-                "message": (
-                    "chore(data): автоматичне оновлення карти від бота "
-                    f"({datetime.now(timezone.utc).strftime('%H:%M %d.%m')})"
-                ),
-                "content": encoded_content,
-            }
-            if sha:
-                body["sha"] = sha
-
-            put_res = client.put(url, json=body)
-            if put_res.status_code in (200, 201):
-                log_to_buffer("✅ Дані відключень успішно оновлені на GitHub Pages")
-            else:
-                log_to_buffer(
-                    f"❌ GitHub map update HTTP {put_res.status_code}: {put_res.text[:300]}"
-                )
+        sync_legacy_map(
+            stats,
+            city_street_totals,
+            raw_accidents=_RAW_ACCIDENTS,
+            per_city_streets=_PER_CITY_STREETS,
+            api_base=API_BASE,
+            city_prefix=CITY_PREFIX,
+            oblast_street_total=_oblast_street_total(),
+            is_real_accident_fn=is_real_accident,
+            is_currently_active_fn=is_currently_active,
+            norm_rem_name_fn=_norm_rem_name,
+            rem_street_denominator_fn=rem_street_denominator,
+            rem_streets_pct_fn=rem_streets_pct,
+            rem_cities_pct_fn=rem_cities_pct,
+            city_street_totals_from_fn=city_street_totals_from,
+            fetch_city_street_totals_fn=fetch_city_street_totals,
+            aggregate_fn=aggregate,
+            log_fn=log_to_buffer,
+        )
     except Exception as e:
-        log_to_buffer(f"❌ Помилка оновлення карти через GitHub API: {e}")
+        log_to_buffer(f"❌ Стара мапа (ztoe_legacy_map) не вдалась: {e}")
+
+
+def run_ztoe_map_sync() -> bool:
+    """Запускає ztoe_map_sync.py (status.json для нової мапи) у підпроцесі."""
+    root_dir = Path(__file__).resolve().parent
+    sync_script = root_dir / "ztoe_map_sync.py"
+    if not sync_script.is_file():
+        log_to_buffer("⚠️ ztoe_map_sync.py не знайдено поруч — пропуск нової мапи")
+        return False
+
+    log_to_buffer("🗺 Запуск ztoe_map_sync.py (status.json для мапи)...")
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(sync_script)],
+            cwd=str(root_dir),
+            capture_output=True,
+            text=True,
+            timeout=240,
+            check=False,
+        )
+        for line in (proc.stdout or "").splitlines():
+            clean = line.strip()
+            if clean:
+                log_to_buffer(f"  {clean}")
+        if proc.returncode == 0:
+            return True
+        err_tail = ""
+        if proc.stderr:
+            err_lines = [ln.strip() for ln in proc.stderr.splitlines() if ln.strip()]
+            if err_lines:
+                err_tail = f" ({err_lines[-1][:180]})"
+        log_to_buffer(
+            f"❌ ztoe_map_sync.py завершився з кодом {proc.returncode}{err_tail}"
+        )
+        return False
+    except subprocess.TimeoutExpired:
+        log_to_buffer("❌ ztoe_map_sync.py перевищив таймаут (240 с)")
+        return False
+    except Exception as e:
+        log_to_buffer(f"❌ Помилка запуску ztoe_map_sync.py: {e}")
+        return False
 
 
 def main() -> int:
@@ -2550,13 +2287,6 @@ def main() -> int:
         log_to_buffer(f"❌ Fetch failed: {e}")
         send_log_to_channel("📊 ЛОГ · АВАРІЇ ЖОЕ (помилка)", message_thread_id=154)
         return 1
-
-    # Ремонти для мапи: /pw_accident_planeds (бот/канал як і раніше — лише аварії).
-    try:
-        planeds = fetch_all_planeds()
-        _merge_repairs(planeds, datetime.now(timezone.utc))
-    except Exception as e:
-        log_to_buffer(f"⚠️ planeds для мапи: {e}")
 
     as_of = datetime.now(KYIV)
     prev = load_latest_summary()
@@ -2584,8 +2314,8 @@ def main() -> int:
             msg += "\n\n" + "  ".join(parts)
             msg += f"\n🕐 {as_of.strftime('%H:%M %d.%m')}"
 
-        do_notify, reason = should_notify_channel(level, prev, as_of)
-        log_to_buffer(f"📢 notify={do_notify} ({reason})")
+        do_notify_empty, reason = should_notify_channel(level, prev, as_of)
+        log_to_buffer(f"📢 notify={do_notify_empty} ({reason})")
         save_to_mongo(
             stats, as_of, msg,
             level=level, level_emoji=level_emoji,
@@ -2597,97 +2327,83 @@ def main() -> int:
             send_district_critical_dms(stats, as_of, None)
         except Exception as e:
             log_to_buffer(f"❌ district DM clear failed: {e}")
-        # оновлення карти (порожній стан)
-        try:
-            outages_data, summary_data, raions_data = build_map_payload(stats, None)
-            push_outages_to_github(
-                outages_data, summary_data, raions_data,
-                repairs_data=build_repairs_block(),
-            )
-        except Exception as e:
-            log_to_buffer(f"❌ GitHub map push failed: {e}")
-        # при порожньому API в канал не шлемо (база оновлена)
-        send_log_to_channel("📊 ЛОГ · АВАРІЇ ЖОЕ", message_thread_id=154)
-        return 0
 
-    city_street_totals = fetch_city_street_totals(accidents)
-    stats = aggregate(accidents, city_street_totals)
-    level, level_emoji, level_label = level_from_cities(stats["total_cities"])
-    msg = format_message(
-        stats, as_of, (level, level_emoji, level_label), city_street_totals
-    )
-
-    log_to_buffer(
-        f"📊 records={stats['total_records']} "
-        f"streets={stats['total_streets']} "
-        f"cities={stats['total_cities']} "
-        f"zhytomyr={stats['zhytomyr_streets']} "
-        f"level={level}"
-    )
-    top_rem = sorted(
-        stats["rem"].items(),
-        key=lambda x: (-x[1]["streets"], -x[1]["cities"]),
-    )[:5]
-    for name, st in top_rem:
-        top_cities = sorted(st.get("city_streets", {}).items(), key=lambda x: -x[1])[:3]
-        cities_s = ", ".join(f"{c}:{n}" for c, n in top_cities)
-        log_to_buffer(
-            f"  REM {name}: streets={st['streets']} cities={st['cities']} [{cities_s}]"
-        )
-
-    do_notify, reason = should_notify_channel(level, prev, as_of)
-    log_to_buffer(f"📢 notify={do_notify} ({reason})")
-
-    notified_ok = False
-    if do_notify:
-        ok = send_notification(msg)
-        if ok:
-            notified_ok = True
-            log_to_buffer(f"✓ Telegram канал: звіт відправлено ({len(msg)} символів)")
-        else:
-            log_to_buffer("❌ Telegram канал: не вдалося відправити")
-        # Особисті DM тим, у кого увімкнено «Стан області» (notify_prefs.region)
-        try:
-            send_region_dms(msg)
-        except Exception as e:
-            log_to_buffer(f"❌ region DM batch failed: {e}")
+        city_street_totals = None
+        do_notify = False
+        notified_ok = False
     else:
-        log_to_buffer("⏭ Telegram канал/region: пропущено (антиспам / рівень)")
-
-    # District CRITICAL — незалежно від рівня області.
-    # Юзери з notify_prefs.district + notify_districts отримують окреме
-    # повідомлення по кожному своєму РЕМ, який зараз CRITICAL.
-    try:
-        send_district_critical_dms(stats, as_of, city_street_totals)
-    except Exception as e:
-        log_to_buffer(f"❌ district DM batch failed: {e}")
-
-    # Оновлення карти (завжди, незалежно від рівня CRITICAL)
-    try:
-        outages_data, summary_data, raions_data = build_map_payload(
-            stats, city_street_totals
+        city_street_totals = fetch_city_street_totals(accidents)
+        stats = aggregate(accidents, city_street_totals)
+        level, level_emoji, level_label = level_from_cities(stats["total_cities"])
+        msg = format_message(
+            stats, as_of, (level, level_emoji, level_label), city_street_totals
         )
-        push_outages_to_github(
-            outages_data, summary_data, raions_data,
-            repairs_data=build_repairs_block(),
-        )
-    except Exception as e:
-        log_to_buffer(f"❌ GitHub map push failed: {e}")
 
-    # Mongo завжди; мітку last_notified оновлюємо лише якщо реально відправили
-    save_to_mongo(
-        stats, as_of, msg,
-        level=level,
-        level_emoji=level_emoji,
-        notified=notified_ok,
-        prev=prev,
-    )
+        log_to_buffer(
+            f"📊 records={stats['total_records']} "
+            f"streets={stats['total_streets']} "
+            f"cities={stats['total_cities']} "
+            f"zhytomyr={stats['zhytomyr_streets']} "
+            f"level={level}"
+        )
+        top_rem = sorted(
+            stats["rem"].items(),
+            key=lambda x: (-x[1]["streets"], -x[1]["cities"]),
+        )[:5]
+        for name, st in top_rem:
+            top_cities = sorted(st.get("city_streets", {}).items(), key=lambda x: -x[1])[:3]
+            cities_s = ", ".join(f"{c}:{n}" for c, n in top_cities)
+            log_to_buffer(
+                f"  REM {name}: streets={st['streets']} cities={st['cities']} [{cities_s}]"
+            )
+
+        do_notify, reason = should_notify_channel(level, prev, as_of)
+        log_to_buffer(f"📢 notify={do_notify} ({reason})")
+
+        notified_ok = False
+        if do_notify:
+            ok = send_notification(msg)
+            if ok:
+                notified_ok = True
+                log_to_buffer(f"✓ Telegram канал: звіт відправлено ({len(msg)} символів)")
+            else:
+                log_to_buffer("❌ Telegram канал: не вдалося відправити")
+            # Особисті DM тим, у кого увімкнено «Стан області» (notify_prefs.region)
+            try:
+                send_region_dms(msg)
+            except Exception as e:
+                log_to_buffer(f"❌ region DM batch failed: {e}")
+        else:
+            log_to_buffer("⏭ Telegram канал/region: пропущено (антиспам / рівень)")
+
+        # District CRITICAL — незалежно від рівня області.
+        # Юзери з notify_prefs.district + notify_districts отримують окреме
+        # повідомлення по кожному своєму РЕМ, який зараз CRITICAL.
+        try:
+            send_district_critical_dms(stats, as_of, city_street_totals)
+        except Exception as e:
+            log_to_buffer(f"❌ district DM batch failed: {e}")
+
+        # Mongo завжди; мітку last_notified оновлюємо лише якщо реально відправили
+        save_to_mongo(
+            stats, as_of, msg,
+            level=level,
+            level_emoji=level_emoji,
+            notified=notified_ok,
+            prev=prev,
+        )
+
+    # ── Оновлення мап (завжди при кожному проході) ─────────────────────────
+    # Щоб вимкнути стару карту (outages.json), закоментуйте один рядок нижче:
+    run_legacy_map_update(stats, city_street_totals)
+
+    # Запуск нової мапи (status.json через ztoe_map_sync.py):
+    run_ztoe_map_sync()
 
     send_log_to_channel("📊 ЛОГ · АВАРІЇ ЖОЕ", message_thread_id=154)
     if do_notify and not notified_ok:
         return 1
     return 0
-
 
 
 if __name__ == "__main__":
