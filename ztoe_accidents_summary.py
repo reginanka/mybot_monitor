@@ -2394,8 +2394,8 @@ def main() -> int:
         )
 
     # ── Оновлення мап (завжди при кожному проході) ─────────────────────────
-    # Щоб вимкнути стару карту (outages.json), закоментуйте один рядок нижче:
-    run_legacy_map_update(stats, city_street_totals)
+    # Щоб знову увімкнути стару карту (outages.json), розкоментуйте рядок нижче:
+    # run_legacy_map_update(stats, city_street_totals)
 
     # Запуск нової мапи (status.json через ztoe_map_sync.py):
     run_ztoe_map_sync()
