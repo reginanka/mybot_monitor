@@ -26,10 +26,27 @@ jobs:
       MAP_GITHUB_REPO: ${{ secrets.MAP_GITHUB_REPO }}
       MAP_GITHUB_TOKEN: ${{ secrets.MAP_GITHUB_TOKEN }}
       MAP_GITHUB_PATH: ${{ secrets.MAP_GITHUB_PATH }}
+      # ── Для нової мапи (ztoe_map_sync.py) ───────────────────────────────────
+      CITY_NAME: ${{ secrets.CITY_NAME }}
+      MAP_SALT: ${{ secrets.MAP_SALT }}
+      MAP_DATA_DIR: _private_map/pipeline/data
+      GPV_CURRENT_PATH: data/current.json
+      MAP_FEED_GITHUB_REPO: ${{ secrets.MAP_FEED_GITHUB_REPO }}
+      MAP_FEED_GITHUB_TOKEN: ${{ secrets.MAP_FEED_GITHUB_TOKEN }}
+      MAP_LOG_THREAD_ID: ${{ secrets.MAP_LOG_THREAD_ID }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+
+      - name: Checkout private map dictionaries
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ secrets.MAP_PRIVATE_REPO }}
+          token: ${{ secrets.MAP_PRIVATE_REPO_TOKEN || secrets.MAP_GITHUB_TOKEN }}
+          path: _private_map
+          sparse-checkout: |
+            pipeline/data
 
       - name: Set up Python
         uses: actions/setup-python@v6
