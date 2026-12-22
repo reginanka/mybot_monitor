@@ -140,7 +140,9 @@ except ModuleNotFoundError:
         city = doc.get("city") or {}
         if not isinstance(city, dict):
             return False
-        return (city.get("name") or "").strip().casefold() == city_name.casefold()
+        cand = strip_settlement_prefix(norm_oblast_key(city.get("name") or ""))
+        target = strip_settlement_prefix(norm_oblast_key(city_name))
+        return bool(cand and cand == target)
 
     def _load_collection(client: object, api_base: str, path: str) -> List[dict]:
         response = client.get(f"{api_base}/{path}", params={"pagination": "false"})  # type: ignore[attr-defined]
@@ -325,7 +327,9 @@ def _doc_is_target_city(doc: dict, city_name: str) -> bool:
     city = doc.get("city") or {}
     if not isinstance(city, dict):
         return False
-    return (city.get("name") or "").strip().casefold() == city_name.casefold()
+    cand = strip_settlement_prefix(norm_oblast_key(city.get("name") or ""))
+    target = strip_settlement_prefix(norm_oblast_key(city_name))
+    return bool(cand and cand == target)
 
 
 def _doc_format_period(doc: dict) -> str:
@@ -677,7 +681,7 @@ def collect_planned_windows(
             return
         if end_wall is not None and end_wall.date() < today:
             return
-        if end_wall is None and start_wall.date() < today:
+        if end_wall is None and start_wall.date() < today and not _doc_is_currently_active(doc, now):
             return
 
         street_obj = doc.get("street") or {}
@@ -769,9 +773,8 @@ def _send_private_report(private_data: dict, now: datetime) -> None:
         "chat_id": chat_id,
         "text": text[:3800],
         "disable_web_page_preview": "true",
+        "message_thread_id": int(thread_raw) if thread_raw.isdigit() else 154,
     }
-    if thread_raw.isdigit():
-        data["message_thread_id"] = int(thread_raw)
 
     with httpx.Client(timeout=30) as client:
         resp = client.post(f"https://api.telegram.org/bot{token}/sendMessage", data=data)
@@ -832,8 +835,9 @@ def fetch_per_city_streets() -> dict[int, int] | None:
 def collect_active_windows(
     accidents: List[dict],
     now: datetime,
+    days_ahead: int = 2,
 ) -> List[dict]:
-    """Збирає активні на цей момент аварії та API ГПВ з /pw_accidents, щоб у прогнозі на поточний час була повна картина."""
+    """Збирає активні та заплановані наперед аварії й API ГПВ з /pw_accidents для прогнозу."""
     city_name = (os.getenv("CITY_NAME") or "").strip()
     if not city_name:
         return []
@@ -841,6 +845,7 @@ def collect_active_windows(
         now = now.replace(tzinfo=KYIV)
     now_kyiv = now.astimezone(KYIV)
     today = now_kyiv.date()
+    max_date = today + timedelta(days=days_ahead)
 
     grouped: dict[Tuple[str, str, str], List[dict]] = defaultdict(list)
     seen: set[Tuple[str, str, str, str, str]] = set()
@@ -848,11 +853,27 @@ def collect_active_windows(
     for doc in accidents:
         if not _doc_is_target_city(doc, city_name):
             continue
-        if not _doc_is_currently_active(doc, now):
+        is_gpv_doc = _doc_is_gpv(doc)
+        if not is_gpv_doc and not _doc_is_accident(doc):
             continue
+
+        start = _parse_dt(doc.get("dateEvent"))
+        if start is None:
+            continue
+        start_wall = _wall_kyiv(start)
+        end = _parse_dt(doc.get("datePlanIn"))
+        raw_end_wall = _wall_kyiv(end) if end is not None else None
+
+        is_active = _doc_is_currently_active(doc, now)
+        if not is_active:
+            if start_wall <= now_kyiv or start_wall.date() > max_date:
+                continue
+            if raw_end_wall is not None and raw_end_wall <= now_kyiv:
+                continue
+
         raw_b = (doc.get("buildingNames") or "").strip()
         buildings = "" if raw_b in ("", "0", "-", "—") else raw_b
-        if not buildings:
+        if is_gpv_doc and not buildings:
             continue
         street_obj = doc.get("street") or {}
         street = (
@@ -863,22 +884,16 @@ def collect_active_windows(
         if not street:
             continue
 
-        start = _parse_dt(doc.get("dateEvent"))
-        if start is None:
-            continue
-        start_wall = _wall_kyiv(start)
-        end = _parse_dt(doc.get("datePlanIn"))
-        if end is not None:
-            end_wall = _wall_kyiv(end)
-            if end_wall <= now_kyiv or end_wall.date() < today:
-                end_wall = datetime.combine(today, time(23, 59, 59), tzinfo=KYIV)
+        if raw_end_wall is not None and raw_end_wall > now_kyiv and raw_end_wall.date() >= today:
+            end_wall = raw_end_wall
         else:
-            end_wall = datetime.combine(today, time(23, 59, 59), tzinfo=KYIV)
+            end_day = today if start_wall.date() < today else min(max_date, start_wall.date())
+            end_wall = datetime.combine(end_day, time(23, 59, 59), tzinfo=KYIV)
 
         from_iso = start_wall.isoformat(timespec="seconds")
         to_iso = end_wall.isoformat(timespec="seconds")
         period = _doc_format_period(doc)
-        kind = "v" if _doc_is_gpv(doc) else "Аварія"
+        kind = "v" if is_gpv_doc else "Аварія"
         dedup_key = (from_iso, to_iso, period, street.casefold(), buildings)
         if dedup_key in seen:
             continue
@@ -919,10 +934,10 @@ def collect_30min_aggregated_planned_slots(
     now: datetime,
     days_ahead: int = 2,
 ) -> List[dict]:
-    """Збирає планові ремонти, ГПВ та активні аварії на кілька днів уперед у форматі pl."""
+    """Збирає планові ремонти, ГПВ та активні/заплановані аварії на кілька днів уперед у форматі pl."""
     repair_windows = collect_planned_windows(accidents, planeds, now, days_ahead=days_ahead)
     gpv_windows = collect_planned_gpv_windows(current_schedules, queue_index, now, days_ahead=days_ahead)
-    active_windows = collect_active_windows(accidents, now)
+    active_windows = collect_active_windows(accidents, now, days_ahead=days_ahead)
 
     combined: dict[Tuple[str, str, str], List[dict]] = defaultdict(list)
     for w in [*repair_windows, *gpv_windows, *active_windows]:
@@ -931,6 +946,7 @@ def collect_30min_aggregated_planned_slots(
             combined[key].append(r)
 
     result_slots: List[dict] = []
+    total_city_streets = len(totals)
     for (from_iso, to_iso, period), rows in sorted(combined.items()):
         if not rows:
             continue
@@ -943,6 +959,7 @@ def collect_30min_aggregated_planned_slots(
                 "from": from_iso,
                 "to": to_iso,
                 "p": period,
+                "pct": _compute_city_off_pct(s_dict, total_city_streets),
                 "s": s_dict,
                 "b": b_list,
             }
