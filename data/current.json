@@ -1750,7 +1750,7 @@
       "queue_key": "3.1",
       "date": "02.01.2027",
       "span": "12:30-13:00",
-      "color": "white"
+      "color": "red"
     },
     {
       "cherga": 3,
@@ -1758,7 +1758,7 @@
       "queue_key": "3.1",
       "date": "02.01.2027",
       "span": "13:00-13:30",
-      "color": "white"
+      "color": "red"
     },
     {
       "cherga": 3,
@@ -1766,7 +1766,7 @@
       "queue_key": "3.1",
       "date": "02.01.2027",
       "span": "13:30-14:00",
-      "color": "white"
+      "color": "red"
     },
     {
       "cherga": 3,
@@ -1774,7 +1774,7 @@
       "queue_key": "3.1",
       "date": "02.01.2027",
       "span": "14:00-14:30",
-      "color": "white"
+      "color": "red"
     },
     {
       "cherga": 3,
@@ -1782,7 +1782,7 @@
       "queue_key": "3.1",
       "date": "02.01.2027",
       "span": "14:30-15:00",
-      "color": "white"
+      "color": "red"
     },
     {
       "cherga": 3,
@@ -2530,7 +2530,7 @@
       "queue_key": "4.1",
       "date": "02.01.2027",
       "span": "13:00-13:30",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 4,
@@ -2538,7 +2538,7 @@
       "queue_key": "4.1",
       "date": "02.01.2027",
       "span": "13:30-14:00",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 4,
@@ -2546,7 +2546,7 @@
       "queue_key": "4.1",
       "date": "02.01.2027",
       "span": "14:00-14:30",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 4,
@@ -2554,7 +2554,7 @@
       "queue_key": "4.1",
       "date": "02.01.2027",
       "span": "14:30-15:00",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 4,
@@ -2916,7 +2916,7 @@
       "queue_key": "4.2",
       "date": "02.01.2027",
       "span": "13:00-13:30",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 4,
@@ -2924,7 +2924,7 @@
       "queue_key": "4.2",
       "date": "02.01.2027",
       "span": "13:30-14:00",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 4,
@@ -2932,7 +2932,7 @@
       "queue_key": "4.2",
       "date": "02.01.2027",
       "span": "14:00-14:30",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 4,
@@ -2940,7 +2940,7 @@
       "queue_key": "4.2",
       "date": "02.01.2027",
       "span": "14:30-15:00",
-      "color": "red"
+      "color": "white"
     },
     {
       "cherga": 4,
@@ -4066,7 +4066,7 @@
       "queue_key": "6.1",
       "date": "02.01.2027",
       "span": "12:30-13:00",
-      "color": "white"
+      "color": "red"
     },
     {
       "cherga": 6,
@@ -4074,7 +4074,7 @@
       "queue_key": "6.1",
       "date": "02.01.2027",
       "span": "13:00-13:30",
-      "color": "white"
+      "color": "red"
     },
     {
       "cherga": 6,
@@ -4082,7 +4082,7 @@
       "queue_key": "6.1",
       "date": "02.01.2027",
       "span": "13:30-14:00",
-      "color": "white"
+      "color": "red"
     },
     {
       "cherga": 6,
@@ -4090,7 +4090,7 @@
       "queue_key": "6.1",
       "date": "02.01.2027",
       "span": "14:00-14:30",
-      "color": "white"
+      "color": "red"
     },
     {
       "cherga": 6,
@@ -4098,7 +4098,7 @@
       "queue_key": "6.1",
       "date": "02.01.2027",
       "span": "14:30-15:00",
-      "color": "white"
+      "color": "red"
     },
     {
       "cherga": 6,
